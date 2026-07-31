@@ -198,6 +198,8 @@ Supported schemes (parser): `ss://`, `ssr://`, `socks5://`, `trojan://`, `trojan
 
 Node parameters (credentials, `sni`, transport/ws/grpc options, `mux`, protocol-specific Hy2/TUIC/Juicity/AnyTLS options) are carried by the share link's userinfo/host/query components — the same fields the `Node` model exposes (`name`, `protocol`, `address`/`host`, `port`, `password`/`username`, `encryption`, `tls`, `sni`, `transport`, `ws_path`, `ws_host`, `grpc_service`, `mux`, ...). An explicit `tag:` prefix overrides the name embedded in the link.
 
+For dae compatibility, Hy2 links may put a port-hopping range in the authority, for example `hysteria2://secret@[2001:db8::1]:40000-50000/?sni=example.com`; honk uses the first port as the base port and carries the range into Hy2 port hopping.
+
 See [components.en.md](./components.en.md) for the full field table and protocol notes (including UDP support matrix).
 
 ## 7. Groups

@@ -23,6 +23,7 @@
 //! config parser and the core subscription fetcher both delegate to
 //! [`Node::from_share_link`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use base64::Engine as _;
@@ -63,7 +64,11 @@ impl Node {
             None => first,
         };
 
-        let url = url::Url::parse(first)
+        // dae accepts a Hy2 port range in the authority (`:40000-50000`).
+        // `url::Url` only accepts one numeric port, so normalize the range
+        // before parsing and carry it into the Hy2 port-hopping field below.
+        let (first, authority_port_hopping) = normalize_hysteria2_port_range(first);
+        let url = url::Url::parse(first.as_ref())
             .map_err(|e| ConfigError::Parse(format!("invalid share link '{}': {}", first, e)))?;
         let scheme = url.scheme();
 
@@ -275,6 +280,8 @@ impl Node {
             // Port hopping (`mport=20000-30000` / `mport=p1,p2`, `mhop=secs`).
             if let Some(v) = query.get("mport").filter(|s| !s.is_empty()) {
                 node.hy2_port_hopping = Some(v.clone());
+            } else if let Some(v) = authority_port_hopping {
+                node.hy2_port_hopping = Some(v);
             }
             if let Some(v) = query.get("mhop") {
                 node.hy2_hop_interval = v.parse().ok();
@@ -348,6 +355,48 @@ impl Node {
 
         Ok(node)
     }
+}
+
+/// Normalize dae's Hy2 authority port range into a URL-compatible port.
+///
+/// For example, `hysteria2://secret@[2001:db8::1]:40000-50000/` becomes
+/// `hysteria2://secret@[2001:db8::1]:40000/` and returns
+/// `Some("40000-50000")` for the Hy2 port-hopping field. Invalid ranges are
+/// left untouched so `url::Url` still reports the malformed link.
+fn normalize_hysteria2_port_range(link: &str) -> (Cow<'_, str>, Option<String>) {
+    let Some(scheme_end) = link.find("://") else {
+        return (Cow::Borrowed(link), None);
+    };
+    let scheme = &link[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("hysteria2") && !scheme.eq_ignore_ascii_case("hysteria") {
+        return (Cow::Borrowed(link), None);
+    }
+
+    let rest = &link[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(port_separator) = authority.rfind(':') else {
+        return (Cow::Borrowed(link), None);
+    };
+    let port_spec = &authority[port_separator + 1..];
+    let Some((start, end)) = port_spec.split_once('-') else {
+        return (Cow::Borrowed(link), None);
+    };
+    let (Ok(start_port), Ok(end_port)) = (start.parse::<u16>(), end.parse::<u16>()) else {
+        return (Cow::Borrowed(link), None);
+    };
+    if start_port == 0 || end_port < start_port {
+        return (Cow::Borrowed(link), None);
+    }
+
+    let mut normalized = String::with_capacity(link.len() - 1 - end.len());
+    normalized.push_str(&link[..scheme_end + 3 + port_separator + 1]);
+    normalized.push_str(&start_port.to_string());
+    normalized.push_str(&rest[authority_end..]);
+    (
+        Cow::Owned(normalized),
+        Some(format!("{start_port}-{end_port}")),
+    )
 }
 
 /// Parse a `vmess://` share link: base64 of a JSON object (v2rayN schema).
