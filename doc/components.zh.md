@@ -173,11 +173,11 @@ node {
 
 **Hysteria2 / TUIC / Juicity**
 
-使用分享链接（`hysteria2://` / `tuic://` / `juicity://`），链接解析后填充 `hy2_*` / `tuic_*` / `juicity_*` 字段。QUIC ALPN/拥塞控制跟随 Handler 默认（无带宽提示时 Hy2 使用 BBR）。hysteria2 链接中 userinfo 为认证密钥（→ `hy2_auth`），`obfs=salamander&obfs-password=<pwd>` 映射到 `hy2_obfs`，`upmbps`/`downmbps` 启用 brutal 发送端并通过 `Hysteria-CC-RX` 通告下行带宽，`mport`/`mhop` 启用客户端端口跳跃（服务端需将端口段 DNAT 到监听端口），`pinSHA256=<hex>` 固定叶证书指纹（替代 PKI/域名校验），`initStreamReceiveWindow`/`initConnReceiveWindow`/`disablePathMTUDiscovery` 调整 QUIC 传输参数：
+使用分享链接（`hysteria2://` / `tuic://` / `juicity://`），链接解析后填充 `hy2_*` / `tuic_*` / `juicity_*` 字段。QUIC ALPN/拥塞控制跟随 Handler 默认（无带宽提示时 Hy2 使用 BBR）。hysteria2 链接中 userinfo 为认证密钥（→ `hy2_auth`），`obfs=salamander&obfs-password=<pwd>` 映射到 `hy2_obfs`，`upmbps`/`downmbps` 启用 brutal 发送端并通过 `Hysteria-CC-RX` 通告下行带宽，`mport`/`mhop` 启用客户端端口跳跃。端口范围可写为 `mport=20000-30000`，也可写为 Hysteria2 authority 中的 `:20000-30000`；同时出现时显式 query `mport` 优先。服务端仍需将端口段 DNAT 到监听端口。`pinSHA256=<hex>` 固定叶证书指纹（替代 PKI/域名校验），`initStreamReceiveWindow`/`initConnReceiveWindow`/`disablePathMTUDiscovery` 调整 QUIC 传输参数：
 
 ```dae
 node {
-    hy2: 'hysteria2://secret@example.com:443?sni=example.com&insecure=1&obfs=salamander&obfs-password=obfspw&upmbps=50&downmbps=200&mport=20000-30000&mhop=30#hy2'
+    hy2: 'hysteria2://secret@[2001:db8::1]:20000-30000/?sni=example.com&insecure=1&obfs=salamander&obfs-password=obfspw&upmbps=50&downmbps=200&mhop=30#hy2'
 }
 ```
 

@@ -181,6 +181,21 @@ node {
     }
 
     #[test]
+    fn test_parse_hysteria2_authority_port_hopping() {
+        let input = r#"
+node {
+    range: 'hysteria2://secret@[2001:db8:1::1]:40000-50000/?sni=example.com'
+}
+"#;
+        let config = parse_dae_config(input).unwrap();
+        assert_eq!(config.nodes.len(), 1);
+        let node = &config.nodes[0];
+        assert_eq!(node.name, "range");
+        assert_eq!(node.port, 40000);
+        assert_eq!(node.hy2_port_hopping.as_deref(), Some("40000-50000"));
+    }
+
+    #[test]
     fn test_parse_groups() {
         let input = r#"
 group {

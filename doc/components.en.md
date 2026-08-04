@@ -205,11 +205,11 @@ node {
 
 **Hysteria2 / TUIC / Juicity**
 
-Prefer share links; the `hy2_*` / `tuic_*` / `juicity_*` fields are derived from them. QUIC ALPN/congestion follow handler defaults (Hy2 uses BBR without bandwidth hints). For hysteria2 the userinfo carries the auth secret (→ `hy2_auth`), `obfs=salamander&obfs-password=<pwd>` maps to `hy2_obfs`, `upmbps`/`downmbps` enable the brutal sender and the `Hysteria-CC-RX` advertisement, `mport`/`mhop` enable client-side port hopping (the server must DNAT the range onto its listen port), `pinSHA256=<hex>` pins the leaf certificate fingerprint (replacing PKI/hostname checks), and `initStreamReceiveWindow`/`initConnReceiveWindow`/`disablePathMTUDiscovery` tune the QUIC transport:
+Prefer share links; the `hy2_*` / `tuic_*` / `juicity_*` fields are derived from them. QUIC ALPN/congestion follow handler defaults (Hy2 uses BBR without bandwidth hints). For hysteria2 the userinfo carries the auth secret (→ `hy2_auth`), `obfs=salamander&obfs-password=<pwd>` maps to `hy2_obfs`, `upmbps`/`downmbps` enable the brutal sender and the `Hysteria-CC-RX` advertisement, and `mport`/`mhop` enable client-side port hopping. Write the range as `mport=20000-30000` or as the Hysteria2 authority port `:20000-30000`; an explicit query `mport` takes precedence when both appear. The server must DNAT the range onto its listen port. `pinSHA256=<hex>` pins the leaf certificate fingerprint (replacing PKI/hostname checks), and `initStreamReceiveWindow`/`initConnReceiveWindow`/`disablePathMTUDiscovery` tune the QUIC transport:
 
 ```dae
 node {
-    hy2: 'hysteria2://secret@example.com:443?sni=example.com&insecure=1&obfs=salamander&obfs-password=obfspw&upmbps=50&downmbps=200&mport=20000-30000&mhop=30#hy2'
+    hy2: 'hysteria2://secret@[2001:db8::1]:20000-30000/?sni=example.com&insecure=1&obfs=salamander&obfs-password=obfspw&upmbps=50&downmbps=200&mhop=30#hy2'
 }
 ```
 

@@ -436,6 +436,47 @@ fn test_hysteria2_auth_and_obfs_params() {
 }
 
 #[test]
+fn test_hysteria2_authority_port_hopping() {
+    let node = Node::from_share_link(
+        "hysteria2://pass@[2001:db8:1::1]:40000-50000/?sni=example.com#authority-range",
+    )
+    .unwrap();
+    assert_eq!(node.host, "[2001:db8:1::1]");
+    assert_eq!(node.port, 40000);
+    assert_eq!(node.hy2_port_hopping.as_deref(), Some("40000-50000"));
+    assert_eq!(node.hy2_auth.as_deref(), Some("pass"));
+    assert_eq!(node.sni.as_deref(), Some("example.com"));
+    assert_eq!(node.name, "authority-range");
+
+    let node = Node::from_share_link(
+        "hysteria2://pass@hy2.example.com:40000,40002-40003/?sni=example.com",
+    )
+    .unwrap();
+    assert_eq!(node.port, 40000);
+    assert_eq!(node.hy2_port_hopping.as_deref(), Some("40000,40002-40003"));
+
+    let node = Node::from_share_link(
+        "hysteria2://pass@[2001:db8:1::1]:40000-50000/?mport=50000,50002-50003&mhop=15",
+    )
+    .unwrap();
+    assert_eq!(node.port, 40000);
+    assert_eq!(node.hy2_port_hopping.as_deref(), Some("50000,50002-50003"));
+    assert_eq!(node.hy2_hop_interval, Some(15));
+
+    let node =
+        Node::from_share_link("hysteria2://pass@[2001:db8:1::1]:40000-50000/?mport=").unwrap();
+    assert_eq!(node.hy2_port_hopping, None);
+
+    for link in [
+        "hysteria2://pass@hy2.example.com:50000-40000/",
+        "hysteria2://pass@hy2.example.com:40000-invalid/",
+        "hysteria2://pass@hy2.example.com:70000-70001/",
+    ] {
+        assert!(Node::from_share_link(link).is_err(), "{link}");
+    }
+}
+
+#[test]
 fn test_ech_query_params() {
     // ech_config=<base64url ECHConfigList> enables ECH and carries the config.
     let node = Node::from_share_link(

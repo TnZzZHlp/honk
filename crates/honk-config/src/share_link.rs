@@ -54,6 +54,12 @@ impl Node {
             None => first,
         };
 
+        let normalized_hy2 = normalize_hysteria2_authority_port_hopping(first);
+        let (first, authority_port_hopping) = match &normalized_hy2 {
+            Some((link, spec)) => (link.as_str(), Some(spec.as_str())),
+            None => (first, None),
+        };
+
         let url = url::Url::parse(first)
             .map_err(|e| ConfigError::Parse(format!("invalid share link '{}': {}", first, e)))?;
         let scheme = url.scheme();
@@ -246,9 +252,13 @@ impl Node {
             if let Some(v) = query.get("downmbps") {
                 node.hy2_down_mbps = v.parse().ok();
             }
-            // Port hopping (`mport=20000-30000` / `mport=p1,p2`, `mhop=secs`).
-            if let Some(v) = query.get("mport").filter(|s| !s.is_empty()) {
-                node.hy2_port_hopping = Some(v.clone());
+            // An explicit query value overrides an authority port range.
+            if let Some(v) = query.get("mport") {
+                if !v.is_empty() {
+                    node.hy2_port_hopping = Some(v.clone());
+                }
+            } else if let Some(v) = authority_port_hopping {
+                node.hy2_port_hopping = Some(v.to_string());
             }
             if let Some(v) = query.get("mhop") {
                 node.hy2_hop_interval = v.parse().ok();
@@ -323,6 +333,76 @@ impl Node {
         node.id = node.derive_id();
         Ok(node)
     }
+}
+
+fn normalize_hysteria2_authority_port_hopping(link: &str) -> Option<(String, String)> {
+    let scheme_end = link.find("://")?;
+    if !matches!(&link[..scheme_end], "hysteria2" | "hysteria") {
+        return None;
+    }
+
+    let authority_start = scheme_end + 3;
+    let authority_end = link[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(link.len(), |offset| authority_start + offset);
+    let authority = &link[authority_start..authority_end];
+    let host_offset = authority.rfind('@').map_or(0, |offset| offset + 1);
+    let host_and_port = &authority[host_offset..];
+
+    let port_start = if host_and_port.starts_with('[') {
+        let closing = host_and_port.find(']')?;
+        if !host_and_port[closing + 1..].starts_with(':') {
+            return None;
+        }
+        authority_start + host_offset + closing + 2
+    } else {
+        let (host, _) = host_and_port.rsplit_once(':')?;
+        if host.is_empty() {
+            return None;
+        }
+        authority_start + host_offset + host.len() + 1
+    };
+    let spec = &link[port_start..authority_end];
+    let base_port = hy2_port_hopping_base_port(spec)?;
+
+    Some((
+        format!(
+            "{}{}{}",
+            &link[..port_start],
+            base_port,
+            &link[authority_end..]
+        ),
+        spec.to_string(),
+    ))
+}
+
+fn hy2_port_hopping_base_port(spec: &str) -> Option<u16> {
+    if !spec.contains('-') && !spec.contains(',') {
+        return None;
+    }
+
+    let mut first_port = None;
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let port = match part.split_once('-') {
+            Some((lo, hi)) => {
+                let lo = lo.trim().parse::<u16>().ok()?;
+                let hi = hi.trim().parse::<u16>().ok()?;
+                if hi < lo {
+                    return None;
+                }
+                lo
+            }
+            None => part.parse::<u16>().ok()?,
+        };
+        if first_port.is_none() {
+            first_port = Some(port);
+        }
+    }
+    first_port
 }
 
 /// Parse a `vmess://` share link: base64 of a JSON object (v2rayN schema).
