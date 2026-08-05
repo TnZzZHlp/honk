@@ -939,10 +939,41 @@ async fn udp_fast_path_hit_enqueues_for_the_endpoint_driver() {
     let mut buf = [0u8; 64];
     // First packet was delivered through the driver start barrier.
     echo.recv_from(&mut buf).await.unwrap();
+    assert!(!udp_fast_path(&pool, &stats, b"wrong-client", addr("10.0.0.2:12345"), dst,).await);
+    assert!(
+        !udp_fast_path(
+            &pool,
+            &stats,
+            b"wrong-destination",
+            client,
+            addr("203.0.113.2:443"),
+        )
+        .await
+    );
+    assert!(
+        !udp_fast_path(
+            &pool,
+            &stats,
+            b"wrong-client-port",
+            addr("10.0.0.1:12346"),
+            dst,
+        )
+        .await
+    );
+    assert!(
+        !udp_fast_path(
+            &pool,
+            &stats,
+            b"wrong-destination-port",
+            client,
+            addr("203.0.113.1:444"),
+        )
+        .await
+    );
     assert!(udp_fast_path(&pool, &stats, b"hello", client, dst).await);
     let udp = stats.udp_snapshot();
     assert_eq!(udp.endpoint_hits, 1);
-    assert_eq!(udp.endpoint_misses, 0);
+    assert_eq!(udp.endpoint_misses, 4);
 
     let (n, from) = tokio::time::timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
         .await
@@ -3107,4 +3138,220 @@ async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() 
         .expect("eligible candidate should still win");
     assert_eq!(winner.name, "eligible-winner");
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+fn preconnect_test_node(name: &str, protocol: NodeProtocol) -> Node {
+    Node {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        protocol,
+        address: format!("{name}.example.com:443"),
+        ..Default::default()
+    }
+}
+
+fn preconnect_test_group(name: &str, policy: GroupPolicy, ids: Vec<uuid::Uuid>) -> Group {
+    Group {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        policy,
+        nodes: ids,
+        filters: vec![],
+        groups: vec![],
+        default: None,
+        final_outbound: None,
+        check_url: None,
+        check_interval: None,
+        tolerance: 50,
+        idle_timeout: None,
+        interrupt_connections: false,
+        created_at: chrono::Utc::now(),
+    }
+}
+
+#[test]
+fn preconnect_candidates_zero_disables_and_eligibility_is_descriptor_driven() {
+    let anytls = preconnect_test_node("anytls", NodeProtocol::AnyTLS);
+    let ss = preconnect_test_node("ss", NodeProtocol::SS);
+    let tuic = preconnect_test_node("tuic", NodeProtocol::Tuic);
+    let trojan = preconnect_test_node("trojan", NodeProtocol::Trojan);
+    let hy2 = preconnect_test_node("hy2", NodeProtocol::Hysteria2);
+    let direct = preconnect_test_node("direct", NodeProtocol::Direct);
+    let block = preconnect_test_node("block", NodeProtocol::Block);
+    let nodes = vec![anytls, ss.clone(), tuic, trojan.clone(), hy2, direct, block];
+    let config = Config {
+        nodes,
+        ..Default::default()
+    };
+    let manager = GroupManager::new(&config.groups, &config.nodes);
+
+    assert!(preconnect_candidates(&config, &manager, 0).is_empty());
+
+    let picked = preconnect_candidates(
+        &config,
+        &manager,
+        honk_config::config::PRECONNECT_NODE_COUNT_AUTO,
+    );
+    assert_eq!(
+        picked.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+        vec!["ss", "trojan"],
+        "AnyTLS/QUIC can never consume a pooled bare TCP; built-ins have no server"
+    );
+}
+
+#[test]
+fn preconnect_candidates_prefer_group_selections_then_config_order() {
+    let ss = preconnect_test_node("ss", NodeProtocol::SS);
+    let trojan = preconnect_test_node("trojan", NodeProtocol::Trojan);
+    let vmess = preconnect_test_node("vmess", NodeProtocol::VMess);
+    let config = Config {
+        nodes: vec![ss, trojan.clone(), vmess],
+        groups: vec![preconnect_test_group(
+            "g",
+            GroupPolicy::Selector,
+            vec![trojan.id],
+        )],
+        ..Default::default()
+    };
+    let manager = GroupManager::new(&config.groups, &config.nodes);
+
+    let picked = preconnect_candidates(&config, &manager, 8);
+    assert_eq!(
+        picked.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+        vec!["trojan", "ss", "vmess"],
+        "the group's current pick leads; config order fills the rest"
+    );
+}
+
+#[test]
+fn preconnect_candidates_auto_caps_at_eight() {
+    let nodes: Vec<_> = (0..12)
+        .map(|i| preconnect_test_node(&format!("ss-{i}"), NodeProtocol::SS))
+        .collect();
+    let config = Config {
+        nodes,
+        ..Default::default()
+    };
+    let manager = GroupManager::new(&config.groups, &config.nodes);
+
+    assert_eq!(
+        preconnect_candidates(
+            &config,
+            &manager,
+            honk_config::config::PRECONNECT_NODE_COUNT_AUTO
+        )
+        .len(),
+        8
+    );
+    assert_eq!(
+        preconnect_candidates(&config, &manager, 3).len(),
+        3,
+        "an explicit count smaller than the eligible set is honored"
+    );
+}
+
+#[test]
+fn probe_warm_runtime_reuses_only_warm_or_stateless_nodes() {
+    let anytls = Node {
+        id: uuid::Uuid::new_v4(),
+        name: "anytls".into(),
+        protocol: NodeProtocol::AnyTLS,
+        address: "anytls.example.com:443".into(),
+        ..Default::default()
+    };
+    let trojan = Node {
+        id: uuid::Uuid::new_v4(),
+        name: "trojan".into(),
+        protocol: NodeProtocol::Trojan,
+        address: "trojan.example.com:443".into(),
+        ..Default::default()
+    };
+    let absent = Node {
+        id: uuid::Uuid::new_v4(),
+        name: "absent".into(),
+        protocol: NodeProtocol::SS,
+        address: "absent.example.com:443".into(),
+        ..Default::default()
+    };
+    let generation =
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(&[anytls.clone(), trojan.clone()])
+            .unwrap();
+
+    assert!(
+        probers::warm_runtime(&generation, &anytls).is_none(),
+        "a cold AnyTLS node probes through an ephemeral runtime"
+    );
+    assert!(
+        probers::warm_runtime(&generation, &absent).is_none(),
+        "a node outside the generation probes ephemerally"
+    );
+    assert!(
+        probers::warm_runtime(&generation, &trojan).is_some(),
+        "a session-less protocol has nothing to retain; reuse the generation runtime"
+    );
+}
+
+fn link_lifecycle_cp(backend: crate::ebpf::mock::MockEbpfBackend) -> ControlPlane {
+    ControlPlane::new(
+        Config::default(),
+        Box::new(backend),
+        Router::new(&[], "direct").unwrap(),
+        Arc::new(ProxyRegistry::default_resolver().unwrap()),
+        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
+        udp_test_forwarder(),
+    )
+    .unwrap()
+}
+
+/// Reload and subscription merge share `apply_runtime_config`, which only
+/// rewrites maps through the live backend — datapath hooks must never be
+/// detached or re-attached outside shutdown.
+#[tokio::test]
+async fn reload_and_merge_never_touch_ebpf_hooks() {
+    use std::sync::atomic::Ordering;
+    let backend = crate::ebpf::mock::MockEbpfBackend::new();
+    let detach = backend.detach_calls.clone();
+    let dyn_attach = backend.dynamic_attach_calls.clone();
+    let dyn_forget = backend.dynamic_forget_calls.clone();
+    let cp = link_lifecycle_cp(backend);
+
+    let drain = DrainTracker::new();
+    assert!(cp.apply_runtime_config(Config::default(), &drain).await);
+    assert!(cp.apply_runtime_config(Config::default(), &drain).await);
+
+    assert_eq!(
+        detach.load(Ordering::Relaxed),
+        0,
+        "reload/merge must never detach datapath hooks"
+    );
+    assert_eq!(dyn_attach.load(Ordering::Relaxed), 0);
+    assert_eq!(dyn_forget.load(Ordering::Relaxed), 0);
+}
+
+/// Shutdown with a flow that never finishes must still detach the hooks and
+/// return in bounded time (the drain tracker caps the wait).
+#[tokio::test]
+async fn shutdown_detaches_hooks_and_stays_bounded_with_stuck_flow() {
+    use std::sync::atomic::Ordering;
+    let backend = crate::ebpf::mock::MockEbpfBackend::new();
+    let detach = backend.detach_calls.clone();
+    let mut cp = link_lifecycle_cp(backend);
+
+    // A flow that never finishes: the drain tracker must cap the wait.
+    cp.drain_tracker.increment();
+    let drain = cp.drain_tracker.clone();
+    let mut removal_task = tokio::spawn(async {});
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        cp.shutdown_datapath(&drain, &mut removal_task)
+            .await
+            .unwrap();
+        cp.finalize_shutdown().await.unwrap();
+    })
+    .await
+    .expect("shutdown must stay bounded with a stuck flow");
+    assert!(
+        detach.load(Ordering::Relaxed) >= 1,
+        "shutdown must detach the datapath hooks"
+    );
 }

@@ -138,13 +138,36 @@ impl QuicRuntime {
     /// Force-close every cached client and reject future client builds.
     /// Awaits the construction/dial critical sections: a client or
     /// connection completed just before the close is closed here rather
-    /// than leaked into a terminating generation.
+    /// than leaked into a terminating generation. The map is drained so a
+    /// closed runtime neither pins dead clients nor reports them as warm.
     pub(crate) async fn force_close_all(&self) {
-        let clients = self.clients.lock().await;
-        self.closed.store(true, Ordering::Release);
-        for client in clients.values() {
+        let clients: Vec<Arc<dyn QuicRuntimeClient>> = {
+            let mut clients = self.clients.lock().await;
+            self.closed.store(true, Ordering::Release);
+            clients.drain().map(|(_, client)| client).collect()
+        };
+        for client in clients {
             client.force_close().await;
         }
+    }
+
+    /// Whether any protocol client already occupies a slot. A contended lock
+    /// means a client build is in flight, which counts as warm: callers use
+    /// this to decide between reusing the runtime and dialing ephemerally,
+    /// and the ephemeral dial would only duplicate that build.
+    pub(crate) fn has_client(&self) -> bool {
+        self.clients
+            .try_lock()
+            .map(|c| !c.is_empty())
+            .unwrap_or(true)
+    }
+
+    /// Number of occupied client slots, or `None` when the map is locked by
+    /// an in-flight client build — "unknown", deliberately distinct from
+    /// zero: gauges must not treat a contended read as a cold node and
+    /// prune its attribution.
+    pub(crate) fn client_count(&self) -> Option<usize> {
+        self.clients.try_lock().map(|c| c.len()).ok()
     }
 }
 
@@ -222,6 +245,24 @@ impl AnyTlsRuntime {
     }
 }
 
+/// Live warm-session gauge of one runtime: retained AnyTLS pool sessions
+/// and occupied QUIC client slots (`None` = count unknown under lock
+/// contention, to be treated as warm rather than cold).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmCounts {
+    pub sessions: usize,
+    pub clients: Option<usize>,
+}
+
+impl Default for WarmCounts {
+    fn default() -> Self {
+        Self {
+            sessions: 0,
+            clients: Some(0),
+        }
+    }
+}
+
 /// The minimal per-node runtime entry (the honest, minimal
 /// PreparedOutbound — not the full scaffold).
 #[derive(Debug)]
@@ -230,11 +271,19 @@ pub struct NodeRuntime {
     pub node: Arc<Node>,
     pub capabilities: OutboundCapabilities,
     pub runtime: ProtocolRuntime,
+    /// One-shot runtime outside any generation (see [`Self::ephemeral`]).
+    /// Session protocols skip their standby janitor for these: there is no
+    /// long-lived owner to keep warm state for, only [`Self::close`] to
+    /// release it deterministically.
+    ephemeral: bool,
 }
 
 impl NodeRuntime {
     /// A generation-free runtime for one-shot callers (standalone probing,
-    /// tests): session protocols get a throwaway pool per runtime.
+    /// tests): session protocols get a throwaway pool per runtime. The
+    /// caller MUST [`Self::close`] it when done — an unclosed ephemeral
+    /// pool keeps its demux-held sessions (and their connections) open
+    /// forever. Prefer [`Self::ephemeral_guarded`], which closes on drop.
     pub fn ephemeral(node: &Node) -> Arc<Self> {
         Arc::new(Self {
             node: Arc::new(node.clone()),
@@ -242,7 +291,32 @@ impl NodeRuntime {
             runtime: crate::descriptor::descriptor(node.protocol)
                 .generation_runtime
                 .build(),
+            ephemeral: true,
         })
+    }
+
+    /// [`Self::ephemeral`] wrapped in an ownership guard whose Drop starts
+    /// the close, so timeout/abort paths that simply drop the probe future
+    /// cannot leak the session-layer resources.
+    pub fn ephemeral_guarded(node: &Node) -> EphemeralRuntimeGuard {
+        EphemeralRuntimeGuard {
+            runtime: Some(Self::ephemeral(node)),
+        }
+    }
+
+    pub(crate) fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
+    /// Close every session-layer resource this runtime owns: AnyTLS pool
+    /// sessions (connections + demux tasks) and cached QUIC clients
+    /// (connection + endpoint driver). Terminal for the runtime; idempotent.
+    pub async fn close(&self) {
+        match &self.runtime {
+            ProtocolRuntime::AnyTls(runtime) => runtime.pool.shutdown(),
+            ProtocolRuntime::Quic(runtime) => runtime.force_close_all().await,
+            ProtocolRuntime::None => {}
+        }
     }
 
     pub(crate) fn anytls_tls_connector(&self) -> anyhow::Result<Arc<crate::tls::TlsConnector>> {
@@ -250,6 +324,43 @@ impl NodeRuntime {
             anyhow::bail!("node '{}' has no AnyTLS runtime", self.node.name);
         };
         runtime.tls.get_or_build(&self.node)
+    }
+
+    /// Whether dialing through this runtime reuses already-warm session
+    /// state instead of establishing — and then retaining — new state.
+    /// Health probes key on this: a warm runtime is reused (the probe then
+    /// measures the hot path), a cold one is bypassed for an ephemeral
+    /// one-shot dial so a probe cycle never fills every node's pool with
+    /// standby sessions. Runtimes without session state report warm: the
+    /// generation and ephemeral forms of their dial are identical.
+    pub fn has_warm_resources(&self) -> bool {
+        match &self.runtime {
+            ProtocolRuntime::None => true,
+            ProtocolRuntime::AnyTls(runtime) => runtime
+                .pool
+                .has_usable_session(crate::proxy::anytls::POOL_KEY),
+            ProtocolRuntime::Quic(runtime) => runtime.has_client(),
+        }
+    }
+
+    /// Retained warm state of this runtime: live AnyTLS pool sessions and
+    /// occupied QUIC client slots. `clients` is `None` when the count is
+    /// unknown (client map locked by an in-flight build) — callers must
+    /// treat unknown as warm, never as cold.
+    pub fn warm_counts(&self) -> WarmCounts {
+        match &self.runtime {
+            ProtocolRuntime::None => WarmCounts::default(),
+            ProtocolRuntime::AnyTls(runtime) => WarmCounts {
+                sessions: runtime
+                    .pool
+                    .live_session_count(crate::proxy::anytls::POOL_KEY),
+                clients: Some(0),
+            },
+            ProtocolRuntime::Quic(runtime) => WarmCounts {
+                sessions: 0,
+                clients: runtime.client_count(),
+            },
+        }
     }
 
     fn tls_connector_sample(&self) -> Option<(Instant, u64)> {
@@ -272,6 +383,58 @@ impl NodeRuntime {
             ProtocolRuntime::AnyTls(runtime) => runtime.tls.is_loaded(),
             ProtocolRuntime::None | ProtocolRuntime::Quic(_) => false,
         }
+    }
+}
+
+/// Ownership guard for an ephemeral [`NodeRuntime`]: Drop initiates the
+/// close, so a probe future dropped mid-flight (timeout, task abort) still
+/// releases the session-layer resources. Use [`Self::close`] on the normal
+/// path to also await the teardown.
+#[derive(Debug)]
+pub struct EphemeralRuntimeGuard {
+    runtime: Option<Arc<NodeRuntime>>,
+}
+
+impl EphemeralRuntimeGuard {
+    /// The guarded runtime for dialing. Valid until [`Self::close`].
+    pub fn runtime(&self) -> Arc<NodeRuntime> {
+        Arc::clone(
+            self.runtime
+                .as_ref()
+                .expect("EphemeralRuntimeGuard outlives its uses"),
+        )
+    }
+
+    /// Initiate the close without awaiting it: idempotent and Drop-safe.
+    /// AnyTLS pool teardown is fully synchronous and completes here; QUIC
+    /// client teardown awaits locks, so it is handed to a runtime-driven
+    /// task when one is available.
+    pub fn request_close(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        match &runtime.runtime {
+            ProtocolRuntime::AnyTls(anytls) => anytls.pool.shutdown(),
+            ProtocolRuntime::Quic(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move { runtime.close().await });
+                }
+            }
+            ProtocolRuntime::None => {}
+        }
+    }
+
+    /// Close the runtime and await full teardown.
+    pub async fn close(mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.close().await;
+        }
+    }
+}
+
+impl Drop for EphemeralRuntimeGuard {
+    fn drop(&mut self) {
+        self.request_close();
     }
 }
 
@@ -314,10 +477,18 @@ pub struct OutboundRuntimeRegistry {
     /// leaves this generation's ownership untouched; drain/shutdown skip
     /// exactly these entries (the successor closes them as their full owner).
     moved_out: parking_lot::Mutex<HashSet<uuid::Uuid>>,
-    /// Admission budget for concurrent proxied dials, scoped to this
-    /// generation: a reload applies a changed limit to new work at once
-    /// while in-flight dials keep their permits until they finish.
+    /// Generation-local configured admission budget. The process-wide
+    /// descriptor gate below is shared by every overlapping generation.
     dial_semaphore: Arc<tokio::sync::Semaphore>,
+    dial_limit: usize,
+    dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
+    dial_ceiling_limit: usize,
+}
+/// One proxied dial admitted by both its generation and the process-wide
+/// descriptor partition. Dropping it releases both capacities.
+pub struct DialPermit {
+    _generation: tokio::sync::OwnedSemaphorePermit,
+    _process: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// Shared cell swapped atomically on reload (same pattern as
@@ -335,18 +506,56 @@ impl OutboundRuntimeRegistry {
         .map(|(registry, _)| registry)
     }
 
-    /// [`Self::build`] with an explicit dial-admission budget and optional
-    /// reuse of the previous generation's runtimes for every node whose
-    /// full config survived the reload unchanged (the content-derived ID
-    /// alone is too narrow — it excludes dial fields like SNI, transport,
-    /// and obfs). Returns the registry plus the ids of the runtimes taken
-    /// from `previous`. Nothing is marked at build time: only a committed
-    /// reload records the transfer on the old generation via
-    /// [`Self::mark_moved_out`], so an aborted reload leaves the old
-    /// generation's drain/shutdown semantics untouched.
+    /// Build with a generation-local dial limit. Descriptor-aware owners that
+    /// overlap generations should use [`Self::build_reusing_with_dial_ceiling`].
     pub fn build_reusing(
         nodes: &[Node],
         max_concurrent_dials: usize,
+        previous: Option<&Self>,
+    ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
+        let dial_ceiling_limit = max_concurrent_dials.max(1);
+        Self::build_reusing_with_admission(
+            nodes,
+            max_concurrent_dials,
+            Arc::new(tokio::sync::Semaphore::new(dial_ceiling_limit)),
+            dial_ceiling_limit,
+            previous,
+        )
+    }
+
+    /// Build while sharing one immutable process-wide dial descriptor ceiling
+    /// with `previous`. A successor may change its generation-local configured
+    /// limit, but old and new permits together never exceed the startup gate.
+    pub fn build_reusing_with_dial_ceiling(
+        nodes: &[Node],
+        max_concurrent_dials: usize,
+        startup_dial_ceiling: usize,
+        previous: Option<&Self>,
+    ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
+        let (dial_ceiling_semaphore, dial_ceiling_limit) = match previous {
+            Some(previous) => (
+                Arc::clone(&previous.dial_ceiling_semaphore),
+                previous.dial_ceiling_limit,
+            ),
+            None => {
+                let limit = startup_dial_ceiling.max(1);
+                (Arc::new(tokio::sync::Semaphore::new(limit)), limit)
+            }
+        };
+        Self::build_reusing_with_admission(
+            nodes,
+            max_concurrent_dials,
+            dial_ceiling_semaphore,
+            dial_ceiling_limit,
+            previous,
+        )
+    }
+
+    fn build_reusing_with_admission(
+        nodes: &[Node],
+        max_concurrent_dials: usize,
+        dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
+        dial_ceiling_limit: usize,
         previous: Option<&Self>,
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         let mut map = HashMap::with_capacity(nodes.len());
@@ -380,6 +589,7 @@ impl OutboundRuntimeRegistry {
                     runtime: crate::descriptor::descriptor(node.protocol)
                         .generation_runtime
                         .build(),
+                    ephemeral: false,
                 }),
             };
             if let Some(prev) = map.insert(node.id, runtime) {
@@ -395,7 +605,12 @@ impl OutboundRuntimeRegistry {
                 nodes: map,
                 terminal: AtomicBool::new(false),
                 moved_out: parking_lot::Mutex::new(HashSet::new()),
-                dial_semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent_dials.max(1))),
+                dial_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    max_concurrent_dials.max(1).min(dial_ceiling_limit),
+                )),
+                dial_limit: max_concurrent_dials.max(1).min(dial_ceiling_limit),
+                dial_ceiling_semaphore,
+                dial_ceiling_limit,
             },
             reused,
         ))
@@ -408,6 +623,11 @@ impl OutboundRuntimeRegistry {
 
     pub fn get(&self, id: &uuid::Uuid) -> Option<Arc<NodeRuntime>> {
         self.nodes.get(id).map(Arc::clone)
+    }
+
+    /// Iterate every runtime of this generation (observability/gauges).
+    pub fn values(&self) -> impl Iterator<Item = &Arc<NodeRuntime>> {
+        self.nodes.values()
     }
 
     pub fn len(&self) -> usize {
@@ -460,12 +680,26 @@ impl OutboundRuntimeRegistry {
         self.terminal.load(Ordering::Acquire)
     }
 
-    /// Acquire one dial-admission permit from this generation's budget.
-    pub async fn acquire_dial_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
-        Arc::clone(&self.dial_semaphore)
+    /// Configured admission ceiling for this immutable generation.
+    pub fn dial_limit(&self) -> usize {
+        self.dial_limit
+    }
+
+    /// Acquire generation-local admission before the shared process gate so
+    /// low configured limits cannot hoard process capacity while waiting.
+    pub async fn acquire_dial_permit(&self) -> DialPermit {
+        let generation = Arc::clone(&self.dial_semaphore)
             .acquire_owned()
             .await
-            .expect("dial semaphore is never closed")
+            .expect("dial semaphore is never closed");
+        let process = Arc::clone(&self.dial_ceiling_semaphore)
+            .acquire_owned()
+            .await
+            .expect("dial ceiling semaphore is never closed");
+        DialPermit {
+            _generation: generation,
+            _process: process,
+        }
     }
 
     /// Make the generation unavailable to new generation-owned work without
@@ -617,6 +851,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_resources_report_session_state_only() {
+        let anytls = node("anytls", NodeProtocol::AnyTLS);
+        let trojan = node("trojan", NodeProtocol::Trojan);
+        let tuic = node("tuic", NodeProtocol::Tuic);
+        let registry =
+            OutboundRuntimeRegistry::build(&[anytls.clone(), trojan.clone(), tuic.clone()])
+                .unwrap();
+
+        let anytls_runtime = registry.get(&anytls.id).unwrap();
+        let tuic_runtime = registry.get(&tuic.id).unwrap();
+        assert!(!anytls_runtime.has_warm_resources());
+        assert!(!tuic_runtime.has_warm_resources());
+        assert!(
+            registry.get(&trojan.id).unwrap().has_warm_resources(),
+            "session-less protocols have nothing to retain either way"
+        );
+
+        struct FakeClient;
+        #[async_trait::async_trait]
+        impl QuicRuntimeClient for FakeClient {
+            fn into_erased(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+            async fn force_close(&self) {}
+        }
+        let ProtocolRuntime::Quic(quic) = &tuic_runtime.runtime else {
+            panic!("tuic runtime expected");
+        };
+        quic.client(|| async { Ok(Arc::new(FakeClient)) })
+            .await
+            .unwrap();
+        assert!(tuic_runtime.has_warm_resources());
+    }
+
+    #[tokio::test]
     async fn build_and_get_roundtrip() {
         let nodes = vec![
             node("a", NodeProtocol::AnyTLS),
@@ -646,6 +915,40 @@ mod tests {
         b.id = a.id;
         let err = OutboundRuntimeRegistry::build(&[a, b]).unwrap_err();
         assert!(matches!(err, RuntimeRegistryError::DuplicateId(..)));
+    }
+
+    #[test]
+    fn explicit_dial_limit_is_generation_owned() {
+        let (registry, _) = OutboundRuntimeRegistry::build_reusing(&[], 7, None).unwrap();
+        assert_eq!(registry.dial_limit(), 7);
+        let (minimum, _) = OutboundRuntimeRegistry::build_reusing(&[], 0, None).unwrap();
+        assert_eq!(minimum.dial_limit(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_generations_share_the_startup_dial_ceiling() {
+        let (first, _) =
+            OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(&[], 3, 4, None).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(first.acquire_dial_permit().await);
+        }
+
+        let (second, _) =
+            OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(&[], 4, 99, Some(&first))
+                .unwrap();
+        assert_eq!(second.dial_limit(), 4);
+        held.push(second.acquire_dial_permit().await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), second.acquire_dial_permit())
+                .await
+                .is_err()
+        );
+
+        drop(held.pop());
+        tokio::time::timeout(Duration::from_millis(100), second.acquire_dial_permit())
+            .await
+            .expect("released process capacity must admit the successor");
     }
 
     #[test]

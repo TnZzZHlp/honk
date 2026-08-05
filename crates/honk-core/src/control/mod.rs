@@ -8,6 +8,7 @@ pub mod packet_sniffer;
 mod probers;
 pub mod quic;
 mod reload;
+mod resource_budget;
 pub mod routing_matcher;
 mod sockets;
 pub mod tcp_sniff;
@@ -54,6 +55,12 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, trace, warn};
 
+/// Bound for shutdown stages that have no natural deadline (watcher join,
+/// runtime-generation retirement, DNS controller/persistence close). The
+/// datapath hooks are already detached by then, so a hung stage must time
+/// out and log rather than leave the process half-torn-down forever.
+const SHUTDOWN_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub mod commands {
     use honk_config::{Config, node::Node};
     use tokio::sync::mpsc;
@@ -83,6 +90,7 @@ pub use commands::ControlCommand;
 use connection::*;
 use probers::*;
 use reload::*;
+pub(crate) use resource_budget::{MAX_EFFECTIVE_NOFILE, ResourceBudget};
 pub use sockets::DnsBpfNotifier;
 use sockets::*;
 
@@ -120,9 +128,9 @@ pub struct ControlPlane {
     /// Node name → eBPF outbound id (push_routing_to_ebpf numbering),
     /// shared with the alive set's outbound resolver; rebuilt on reload.
     outbound_id_map: Arc<parking_lot::RwLock<std::collections::HashMap<uuid::Uuid, u8>>>,
-    /// Concurrency limiter to prevent tokio thread starvation under high load.
-    /// Default: 1024 concurrent connections. Each connection handler acquires a
-    /// permit before spawning; the accept loop waits when the limit is reached.
+    resource_budget: ResourceBudget,
+    /// Active TCP flow admission. Each permit accounts for the accepted
+    /// client socket and one outbound socket in the descriptor budget.
     concurrency_limit: Arc<tokio::sync::Semaphore>,
     /// Cold non-DNS UDP initialization budget. Ready endpoints bypass it.
     udp_concurrency_limit: Arc<tokio::sync::Semaphore>,
@@ -192,6 +200,26 @@ impl ControlPlane {
         dns_forwarder: std::sync::Arc<crate::dns::forwarder::DnsForwarder>,
         dns_upstream_pool: Arc<crate::dns::upstream_pool::UpstreamPool>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_upstream_pool_and_budget(
+            config,
+            ebpf,
+            router,
+            proxy_registry,
+            dns_forwarder,
+            dns_upstream_pool,
+            ResourceBudget::for_nofile(MAX_EFFECTIVE_NOFILE),
+        )
+    }
+
+    pub(crate) fn new_with_upstream_pool_and_budget(
+        config: Config,
+        ebpf: Box<dyn EbpfBackend>,
+        router: Router,
+        proxy_registry: std::sync::Arc<ProxyRegistry>,
+        dns_forwarder: std::sync::Arc<crate::dns::forwarder::DnsForwarder>,
+        dns_upstream_pool: Arc<crate::dns::upstream_pool::UpstreamPool>,
+        resource_budget: ResourceBudget,
+    ) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::channel(256);
 
         // Create alive set for node health checking and pass it into the group
@@ -245,13 +273,28 @@ impl ControlPlane {
         // Per-node runtime registry (single owner of session-layer
         // resources, keyed by Node.id). Invalid node sets (nil/duplicate
         // UUIDs) are a fatal config error at startup.
-        let (runtime_registry, _) = honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
-            &config.nodes,
-            config.global.max_concurrent_dials,
-            None,
-        )
-        .map_err(|e| anyhow::anyhow!("invalid node set: {}", e))?;
+        let dial_limit = resource_budget.clamp_dials(config.global.max_concurrent_dials);
+        let (runtime_registry, _) =
+            honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
+                &config.nodes,
+                dial_limit,
+                resource_budget.transient_dials,
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("invalid node set: {}", e))?;
         let runtime_registry = runtime_registry.into_shared();
+        info!(
+            nofile = resource_budget.effective_nofile,
+            fixed = resource_budget.fixed_reserve,
+            tcp_flows = resource_budget.active_tcp_flows,
+            tcp_pool = resource_budget.tcp_pool_entries,
+            dials = dial_limit,
+            dial_ceiling = resource_budget.transient_dials,
+            udp_endpoints = resource_budget.udp_endpoints,
+            udp_slow = resource_budget.udp_slow_path,
+            dns_slow = resource_budget.dns_slow_path,
+            "Control-plane descriptor budget"
+        );
         let outbound_runtime = runtime_registry.read().clone();
         dns_upstream_pool.set_runtime_generation(Arc::clone(&outbound_runtime))?;
         {
@@ -353,19 +396,30 @@ impl ControlPlane {
             runtime_registry,
             stats: Arc::new(StatsManager::new()),
             drain_tracker: Arc::new(DrainTracker::new()),
-            udp_pool: Arc::new(UdpEndpointPool::new()),
+            udp_pool: Arc::new(UdpEndpointPool::with_capacity_limit(
+                resource_budget.udp_endpoints,
+            )),
             sniffer_pool: Arc::new(PacketSnifferPool::new()),
             tcp_sniff_neg_cache: Arc::new(crate::control::tcp_sniff::TcpSniffNegCache::new()),
             command_tx: tx,
             command_rx: Some(rx),
             alive_set,
-            connection_pool: Arc::new(ConnectionPool::new()),
+            connection_pool: Arc::new(ConnectionPool::with_capacity_limit(
+                resource_budget.tcp_pool_entries,
+            )),
             connection_tracker: Arc::new(ConnectionTracker::new()),
             cache_db: None,
             outbound_id_map,
-            concurrency_limit: Arc::new(tokio::sync::Semaphore::new(1024)),
-            udp_concurrency_limit: Arc::new(tokio::sync::Semaphore::new(256)),
-            dns_concurrency_limit: Arc::new(tokio::sync::Semaphore::new(256)),
+            resource_budget,
+            concurrency_limit: Arc::new(tokio::sync::Semaphore::new(
+                resource_budget.active_tcp_flows,
+            )),
+            udp_concurrency_limit: Arc::new(tokio::sync::Semaphore::new(
+                resource_budget.udp_slow_path,
+            )),
+            dns_concurrency_limit: Arc::new(tokio::sync::Semaphore::new(
+                resource_budget.dns_slow_path,
+            )),
             background_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             udp_warm_task: tokio::sync::Mutex::new(None),
             mode_state: None,
@@ -837,6 +891,7 @@ impl ControlPlane {
                         self.config.clone(),
                         self.proxy_registry.clone(),
                         self.runtime_registry.clone(),
+                        self.stats.clone(),
                         check_method.clone(),
                     ));
                     alive_set
@@ -886,6 +941,7 @@ impl ControlPlane {
                     self.config.clone(),
                     self.proxy_registry.clone(),
                     self.runtime_registry.clone(),
+                    self.stats.clone(),
                     dns_target,
                 )));
                 info!("UDP health check enabled (dns={})", dns_target);
@@ -964,40 +1020,31 @@ impl ControlPlane {
         // full TCP+TLS+handshake RTT on the critical path.
         {
             let config = self.config.read().await;
-            let count = config.global.preconnect_node_count as usize;
+            let count = config.global.preconnect_node_count;
             let connect_timeout =
                 std::time::Duration::from_millis(config.global.connect_timeout_ms);
-            let effective_count = if count == 0 {
-                config.nodes.len().min(8)
+            let max_concurrent = if count == honk_config::config::PRECONNECT_NODE_COUNT_AUTO {
+                4usize
             } else {
-                count.min(config.nodes.len())
+                count.min(8)
             };
-            let max_concurrent = if count == 0 { 4usize } else { count.min(8) };
-            // QUIC nodes can't reuse a bare TCP dial (pool_bare_tcp = false),
-            // so depositing one only poisons the first flow on it.
-            let nodes: Vec<_> = config
-                .nodes
-                .iter()
-                .filter(|node| {
-                    !matches!(
-                        node.protocol,
-                        NodeProtocol::Tuic | NodeProtocol::Juicity | NodeProtocol::Hysteria2
-                    )
-                })
-                .take(effective_count)
-                .cloned()
-                .collect();
+            let nodes = {
+                let manager = self.group_manager.read().clone();
+                preconnect_candidates(&config, &manager, count)
+            };
             drop(config);
 
             if !nodes.is_empty() {
                 let node_count = nodes.len();
                 let pool = self.connection_pool.clone();
+                let stats = self.stats.clone();
                 let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
                 let handle = tokio::spawn(async move {
                     let mut set = tokio::task::JoinSet::new();
                     for node in nodes {
                         let addr = format!("{}:{}", node.host(), node.port);
                         let pool = pool.clone();
+                        let stats = stats.clone();
                         let sem = semaphore.clone();
                         set.spawn(async move {
                             let _permit = sem.acquire_owned().await;
@@ -1007,6 +1054,10 @@ impl ControlPlane {
                                 Ok(stream) => {
                                     if is_tcp_stream_alive(&stream) {
                                         pool.deposit_tcp(&addr, stream).await;
+                                        stats.mark_warm(
+                                            node.id,
+                                            crate::stats::WarmReason::Preconnect,
+                                        );
                                         debug!(
                                             "Preconnect warmup: deposited connection to {}",
                                             addr
@@ -1060,7 +1111,6 @@ impl ControlPlane {
 
         let mut rx = self.command_rx.take().expect("command_rx already taken");
         let drain = self.drain_tracker.clone();
-        let ebpf = self.ebpf.clone();
 
         let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(5));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1194,48 +1244,7 @@ impl ControlPlane {
                             let _ = tx.send(StatsSnapshot { per_outbound: snap, total_connections: total }).await;
                         }
                         Some(ControlCommand::Shutdown) | None => {
-                            info!("Control plane shutting down, draining {} active connections",
-                                drain.active_count());
-                            if let Err(error) = ebpf.write().await.set_datapath_ready(false) {
-                                warn!(%error, "failed to close eBPF datapath admission");
-                            }
-                            drain.start_rejecting();
-                            self.stop_udp_warm_coordinator().await;
-                            if !self.udp_pool.shutdown().await {
-                                error!("UDP endpoint shutdown required forced cleanup");
-                            }
-                            // Keep the removal consumer alive until terminal endpoint cleanup has
-                            // emitted and drained every conn-state/tracker retirement.
-                            if let Err(error) = (&mut udp_removal_task).await {
-                                warn!("UDP removal consumer failed during shutdown: {}", error);
-                            }
-                            // Abort remaining background tasks (health check, janitors, preconnect)
-                            // only after UDP drivers and their removal sink have drained.
-                            {
-                                let mut tasks = self.background_tasks.lock().await;
-                                for handle in tasks.drain(..) {
-                                    handle.abort();
-                                }
-                            }
-                            // Stop the interface watcher first: it shares the
-                            // backend and could re-attach hooks mid-drain.
-                            #[cfg(feature = "ebpf")]
-                            if let Some(watcher) = self.iface_watcher.take() {
-                                watcher.shutdown().await;
-                            }
-                            // Detach BPF hooks immediately to restore network connectivity
-                            // before draining connections (matches Go dae behaviour).
-                            let mut ebpf = ebpf.write().await;
-                            if let Err(e) = ebpf.detach_hooks() {
-                                warn!("Failed to detach BPF hooks: {}", e);
-                            }
-                            drop(ebpf);
-                            drain.drain().await?;
-                            // Active flows own the current runtime until the
-                            // drain completes; only then terminally close its
-                            // AnyTLS pools and reject any late warm work.
-                            let generation = self.runtime_registry.read().clone();
-                            generation.shutdown().await;
+                            self.shutdown_datapath(&drain, &mut udp_removal_task).await?;
                             break;
                         }
                     }
@@ -1243,15 +1252,107 @@ impl ControlPlane {
             }
         }
 
-        self.dns_controller.shutdown().await;
+        self.finalize_shutdown().await
+    }
+
+    /// Datapath half of shutdown: close admission, stop background work,
+    /// detach the eBPF hooks (network restored before the connection drain,
+    /// Go dae behaviour), then drain flows and retire the outbound runtime
+    /// generation.  Every await without a natural deadline is bounded —
+    /// with the hooks already detached, a hung stage would otherwise leave
+    /// the engine half-torn-down forever: links gone, process alive.
+    async fn shutdown_datapath(
+        &mut self,
+        drain: &Arc<DrainTracker>,
+        udp_removal_task: &mut tokio::task::JoinHandle<()>,
+    ) -> anyhow::Result<()> {
+        info!(
+            "Control plane shutting down, draining {} active connections",
+            drain.active_count()
+        );
+        if let Err(error) = self.ebpf.write().await.set_datapath_ready(false) {
+            warn!(%error, "failed to close eBPF datapath admission");
+        }
+        drain.start_rejecting();
+        self.stop_udp_warm_coordinator().await;
+        if !self.udp_pool.shutdown().await {
+            error!("UDP endpoint shutdown required forced cleanup");
+        }
+        // Keep the removal consumer alive until terminal endpoint cleanup has
+        // emitted and drained every conn-state/tracker retirement.
+        if let Err(error) = (&mut *udp_removal_task).await {
+            warn!("UDP removal consumer failed during shutdown: {}", error);
+        }
+        // Abort remaining background tasks (health check, janitors, preconnect)
+        // only after UDP drivers and their removal sink have drained.
+        {
+            let mut tasks = self.background_tasks.lock().await;
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        // Stop the interface watcher first: it shares the backend and could
+        // re-attach hooks mid-drain. The timeout aborts the worker instead
+        // of detaching it (a detached watcher could re-attach hooks after
+        // detach_hooks).
+        #[cfg(feature = "ebpf")]
+        if let Some(watcher) = self.iface_watcher.take() {
+            watcher.shutdown(SHUTDOWN_STAGE_TIMEOUT).await;
+        }
+        // Detach BPF hooks immediately to restore network connectivity
+        // before draining connections (matches Go dae behaviour).
+        info!("shutdown: detaching eBPF hooks");
+        {
+            let mut ebpf = self.ebpf.write().await;
+            if let Err(e) = ebpf.detach_hooks() {
+                warn!("Failed to detach BPF hooks: {}", e);
+            }
+        }
+        info!("shutdown: draining connections");
+        drain.drain().await?;
+        // Active flows own the current runtime until the drain completes; only
+        // then terminally close its AnyTLS pools and reject any late warm work.
+        // Dropping this future on timeout detaches nothing: the force-closes
+        // are synchronous once entered and none of the runtimes touch the
+        // eBPF backend.
+        let generation = self.runtime_registry.read().clone();
+        info!("shutdown: retiring outbound runtime generation");
+        if tokio::time::timeout(SHUTDOWN_STAGE_TIMEOUT, generation.shutdown())
+            .await
+            .is_err()
+        {
+            warn!(
+                "outbound runtime generation shutdown exceeded {:?}; continuing",
+                SHUTDOWN_STAGE_TIMEOUT
+            );
+        }
+        Ok(())
+    }
+
+    /// Userspace half of shutdown: DNS controller, DNS persistence, and the
+    /// eBPF backend cleanup.  Bounded like `shutdown_datapath` so a stuck
+    /// DNS transport cannot pin the process after the datapath is down.
+    async fn finalize_shutdown(&mut self) -> anyhow::Result<()> {
+        info!("shutdown: stopping DNS controller");
+        self.dns_controller.shutdown(SHUTDOWN_STAGE_TIMEOUT).await;
         let dns_cache = self.dns_controller.cache().await;
         let persistence = dns_cache.lock().await.persistence();
-        if let Some(persistence) = persistence
-            && let Err(error) = persistence.shutdown().await
-        {
-            warn!(%error, "DNS persistence shutdown failed");
+        if let Some(persistence) = persistence {
+            // The worker is a std thread that cannot be aborted, but the
+            // Shutdown command is queued before the join starts, and the
+            // spawn_blocking join keeps owning the thread handle even if
+            // this future is dropped on timeout — no detached writer.
+            match tokio::time::timeout(SHUTDOWN_STAGE_TIMEOUT, persistence.shutdown()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(%error, "DNS persistence shutdown failed"),
+                Err(_) => warn!(
+                    "DNS persistence shutdown exceeded {:?}; continuing",
+                    SHUTDOWN_STAGE_TIMEOUT
+                ),
+            }
         }
-        ebpf.write().await.cleanup().await?;
+        info!("shutdown: cleaning up eBPF backend");
+        self.ebpf.write().await.cleanup().await?;
         info!("Control plane stopped");
         Ok(())
     }
@@ -1600,4 +1701,53 @@ pub(crate) fn direct_check_addr(bootstrap_resolver: &str) -> String {
     } else {
         crate::outbound::DEFAULT_DIRECT_CHECK_ADDR.to_string()
     }
+}
+
+/// Pick the nodes the startup preconnect warm-up dials: each group's current
+/// selection (selector pick / urltest winner, peek semantics) first, then
+/// config order to fill the remaining budget. Eligibility is
+/// descriptor-driven — multiplexed (AnyTLS) and QUIC nodes can never consume
+/// a pooled bare TCP — and the built-in direct/block markers have no server
+/// to dial. `count == 0` disables the warm-up; the
+/// [`honk_config::config::PRECONNECT_NODE_COUNT_AUTO`] sentinel caps at
+/// `min(nodes, 8)`.
+pub(super) fn preconnect_candidates(
+    config: &Config,
+    group_manager: &GroupManager,
+    count: usize,
+) -> Vec<Node> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let limit = if count == honk_config::config::PRECONNECT_NODE_COUNT_AUTO {
+        config.nodes.len().min(8)
+    } else {
+        count
+    };
+    fn eligible(node: &Node) -> bool {
+        !matches!(node.protocol, NodeProtocol::Direct | NodeProtocol::Block)
+            && (honk_outbound::descriptor::descriptor(node.protocol).pool_bare_tcp)(node)
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut selected: Vec<Node> = Vec::new();
+    let push = |node: &Node,
+                seen: &mut std::collections::HashSet<uuid::Uuid>,
+                selected: &mut Vec<Node>| {
+        if selected.len() < limit && eligible(node) && seen.insert(node.id) {
+            selected.push(node.clone());
+        }
+    };
+    for group in &config.groups {
+        if let Some(node) = group_manager
+            .peek_selection_plan_for_domain(&group.name, ProbeDomain::Tcp, IpVersion::V4)
+            .nodes
+            .first()
+        {
+            push(node, &mut seen, &mut selected);
+        }
+    }
+    for node in &config.nodes {
+        push(node, &mut seen, &mut selected);
+    }
+    selected
 }
