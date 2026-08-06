@@ -114,6 +114,9 @@ pub enum IfaceRole {
     /// the slave without touching the master's qdiscs, so it gets
     /// lan_ingress + wan_egress (mirrors the startup expansion).
     LanBondSlave,
+    /// Slave of a WAN bond master: locally-originated traffic can bypass the
+    /// master's egress qdisc, so only wan_egress belongs on this interface.
+    WanBondSlave,
 }
 
 /// Per-direction outcome of a dynamic attach: which hooks are live on the
@@ -165,6 +168,17 @@ pub trait EbpfBackend: Send + Sync {
     /// Open or close admission at the TC entry points. Implementations must
     /// publish listener sockets before setting this to `true`.
     fn set_datapath_ready(&mut self, _ready: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Write the mode-based direct-offload policy (the
+    /// `DATAPATH_FLAG_OFFLOAD_*` bits) into `DATAPATH_FLAGS_MAP`.  The
+    /// control plane recomputes and pushes the full word on startup, at the
+    /// reload commit point, and on every clash mode switch; `lan_ingress`
+    /// reads it once per new flow and caches the decision per flow, so the
+    /// write takes effect for new flows only — established flows keep the
+    /// decision they were created with.
+    fn set_datapath_flags(&mut self, _flags: u32) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -367,6 +381,36 @@ pub trait EbpfBackend: Send + Sync {
             self.udp_conn_state_remove(key)?;
         }
         Ok(keys.len())
+    }
+
+    /// UDP post-decision offload: rewrite the flow's published conn_state
+    /// routing meta to an offloaded direct decision
+    /// (`RoutingMeta::set_offloaded_direct`), so the `lan_ingress`
+    /// established-UDP path passes subsequent packets straight through the
+    /// kernel.  Called by the control plane only after its decision for the
+    /// flow has fully converged to `direct` — never during endpoint
+    /// initialization or cold-URLTest staggering, and never for a proxied
+    /// or port-53 flow.
+    ///
+    /// Returns `Ok(false)` when the flow has no published conn_state
+    /// (already swept, or never conntracked); the flow then simply stays on
+    /// the userspace datapath.  The read-modify-write races only with the
+    /// datapath's throttled `last_seen_ns` refresh, which may be rolled
+    /// back by a few seconds at worst — established packets never
+    /// republish the meta.
+    fn offload_udp_flow(&mut self, key: &TuplesKey) -> anyhow::Result<bool> {
+        let Some(mut state) = self.udp_conn_state_lookup(key)? else {
+            return Ok(false);
+        };
+        if !state.meta.is_published() {
+            return Ok(false);
+        }
+        if unsafe { state.meta.raw } & ROUTING_META_FLAG_OFFLOAD != 0 {
+            return Ok(true);
+        }
+        state.meta.set_offloaded_direct();
+        self.udp_conn_state_store(key, &state)?;
+        Ok(true)
     }
 
     fn redirect_track_lookup(&self, key: &RedirectTuple) -> anyhow::Result<Option<RedirectEntry>>;
