@@ -203,6 +203,8 @@ honk 有三套互相独立的预热机制，全部有预算约束——都不随
 
 分享链接中的参数会映射到 `Node` 字段：`name`、`protocol`、`address`/`host`、`port`、`password`/`username`、`encryption`、`tls`、`sni`、`transport`、`ws_path`、`ws_host`、`grpc_service`，以及 Hy2/TUIC/Juicity/AnyTLS 专用字段。
 
+为兼容 dae，Hy2 链接也支持在 authority 中直接写端口跳跃范围，例如 `hysteria2://secret@[2001:db8::1]:40000-50000/?sni=example.com`；honk 会使用起始端口作为基础端口，并将整个范围用于 Hy2 端口跳跃。
+
 完整字段表与协议注意点（含 UDP 支持矩阵）见 [components.zh.md](./components.zh.md)。
 
 ## 7. 组（group）

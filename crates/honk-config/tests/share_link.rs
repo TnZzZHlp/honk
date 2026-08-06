@@ -433,6 +433,19 @@ fn test_hysteria2_auth_and_obfs_params() {
     assert_eq!(node.hy2_port_hopping.as_deref(), Some("20000-20010,30000"));
     assert_eq!(node.hy2_hop_interval, Some(15));
     assert_eq!(node.tls_pin_sha256.as_deref(), Some("aabbcc"));
+
+    // dae also writes the port-hopping range directly in the authority.
+    let node = Node::from_share_link("hysteria2://pass@[2001:db8::1]:40000-50000/?sni=example.com")
+        .unwrap();
+    assert_eq!(node.port, 40000);
+    assert_eq!(node.host, "[2001:db8::1]");
+    assert_eq!(node.hy2_port_hopping.as_deref(), Some("40000-50000"));
+
+    // An explicit mport query remains authoritative when both forms exist.
+    let node = Node::from_share_link("hysteria2://pass@example.com:40000-50000/?mport=41000-41001")
+        .unwrap();
+    assert_eq!(node.port, 40000);
+    assert_eq!(node.hy2_port_hopping.as_deref(), Some("41000-41001"));
 }
 
 #[test]
