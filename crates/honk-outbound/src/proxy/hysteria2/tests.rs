@@ -1,7 +1,7 @@
 use super::*;
 use crate::quic::testutil;
 use honk_config::types::NodeProtocol;
-use quinn::EndpointConfig;
+use std::io::IoSliceMut;
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -124,14 +124,18 @@ async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8])
     let config = testutil::server_config(&[b"h3"], true).unwrap();
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
+    let socket = Arc::new(tokio::net::UdpSocket::from_std(std_socket).unwrap());
+    let inner = quinn::udp::UdpSocketState::new((&*socket).into()).unwrap();
     let socket = Arc::new(Hy2UdpSocket {
-        socket: Arc::new(tokio::net::UdpSocket::from_std(std_socket).unwrap()),
+        socket,
+        inner,
         obfs: Some(Arc::from(obfs_password)),
         hop: Mutex::new(None),
     });
     let runtime = quinn::default_runtime().unwrap();
     let endpoint = Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
+        crate::quic::endpoint_config_with_mtu(hy2_endpoint_receive_mtu(1472, true).unwrap())
+            .unwrap(),
         Some(config),
         socket,
         runtime,
@@ -1000,6 +1004,76 @@ fn test_parse_port_hopping() {
     assert_eq!(parse_port_hopping(""), None);
     assert_eq!(parse_port_hopping("abc"), None);
     assert_eq!(parse_port_hopping("9000-8000"), None);
+}
+
+#[test]
+fn test_salamander_open_coalesced_datagrams() {
+    let password = b"obfs-password";
+    let first_plain = vec![0xA5; 1252];
+    let second_plain = vec![0x5A; 561];
+    let first = salamander_seal(password, &first_plain);
+    let second = salamander_seal(password, &second_plain);
+
+    let mut buf = first;
+    let encrypted_stride = buf.len();
+    buf.extend_from_slice(&second);
+    let mut meta = quinn::udp::RecvMeta {
+        addr: "127.0.0.1:443".parse().unwrap(),
+        len: buf.len(),
+        stride: encrypted_stride,
+        ecn: None,
+        dst_ip: None,
+    };
+    assert!(salamander_open_coalesced(password, &mut buf, &mut meta));
+    assert_eq!(meta.len, first_plain.len() + second_plain.len());
+    assert_eq!(meta.stride, first_plain.len());
+    assert_eq!(&buf[..first_plain.len()], first_plain);
+    assert_eq!(&buf[first_plain.len()..meta.len], second_plain);
+}
+
+#[test]
+fn test_salamander_receive_buffer_reserves_salt() {
+    assert_eq!(hy2_endpoint_receive_mtu(1252, false).unwrap(), 1252);
+    assert_eq!(hy2_endpoint_receive_mtu(1252, true).unwrap(), 1260);
+    assert!(hy2_endpoint_receive_mtu(65_527, true).is_err());
+}
+
+#[test]
+fn test_salamander_discards_malformed_packets_and_compacts_valid_ones() {
+    let password = b"obfs-password";
+    let sealed = salamander_seal(password, b"valid");
+    let mut malformed = [0_u8; 32];
+    let mut valid = [0_u8; 32];
+    valid[..sealed.len()].copy_from_slice(&sealed);
+    let addr = "127.0.0.1:40000".parse().unwrap();
+    let mut meta = [
+        quinn::udp::RecvMeta {
+            addr,
+            len: SALAMANDER_SALT_LEN,
+            stride: SALAMANDER_SALT_LEN,
+            ecn: None,
+            dst_ip: None,
+        },
+        quinn::udp::RecvMeta {
+            addr,
+            len: sealed.len(),
+            stride: sealed.len(),
+            ecn: None,
+            dst_ip: None,
+        },
+    ];
+
+    {
+        let mut bufs = [IoSliceMut::new(&mut malformed), IoSliceMut::new(&mut valid)];
+        assert_eq!(
+            prepare_received_datagrams(Some(password), Some(443), &mut bufs, &mut meta, 2),
+            1
+        );
+    }
+    assert_eq!(meta[0].addr.port(), 443);
+    assert_eq!(meta[0].len, b"valid".len());
+    assert_eq!(meta[0].stride, b"valid".len());
+    assert_eq!(&malformed[..meta[0].len], b"valid");
 }
 
 #[test]

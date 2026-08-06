@@ -140,16 +140,97 @@ pub(super) fn salamander_open(password: &[u8], buf: &mut [u8]) -> Option<usize> 
     Some(len)
 }
 
+pub(super) fn salamander_open_coalesced(
+    password: &[u8],
+    buf: &mut [u8],
+    meta: &mut quinn::udp::RecvMeta,
+) -> bool {
+    let encrypted_stride = meta.stride;
+    if encrypted_stride <= SALAMANDER_SALT_LEN || meta.len == 0 || meta.len > buf.len() {
+        return false;
+    }
+
+    let mut read = 0;
+    let mut written = 0;
+    let mut segments = 0;
+    while read < meta.len {
+        let encrypted_len = (meta.len - read).min(encrypted_stride);
+        let Some(plain_len) = salamander_open(password, &mut buf[read..read + encrypted_len])
+        else {
+            return false;
+        };
+        if written != read {
+            buf.copy_within(read..read + plain_len, written);
+        }
+        read += encrypted_len;
+        written += plain_len;
+        segments += 1;
+    }
+
+    meta.len = written;
+    meta.stride = if segments == 1 {
+        written
+    } else {
+        encrypted_stride - SALAMANDER_SALT_LEN
+    };
+    true
+}
+
+pub(super) fn prepare_received_datagrams(
+    obfs: Option<&[u8]>,
+    base_port: Option<u16>,
+    bufs: &mut [IoSliceMut<'_>],
+    meta: &mut [quinn::udp::RecvMeta],
+    count: usize,
+) -> usize {
+    let mut valid_count = 0;
+    for index in 0..count {
+        let len = meta[index].len;
+        if len > bufs[index].len() {
+            continue;
+        }
+        if let Some(password) = obfs
+            && !salamander_open_coalesced(password, &mut bufs[index][..len], &mut meta[index])
+        {
+            continue;
+        }
+        if let Some(base) = base_port {
+            meta[index].addr = SocketAddr::new(meta[index].addr.ip(), base);
+        }
+        let received_meta = meta[index];
+        if valid_count != index {
+            let (before, after) = bufs.split_at_mut(index);
+            before[valid_count][..received_meta.len]
+                .copy_from_slice(&after[0][..received_meta.len]);
+            meta[valid_count] = received_meta;
+        }
+        valid_count += 1;
+    }
+    valid_count
+}
+
+pub(super) fn hy2_endpoint_receive_mtu(mtu: u16, obfs: bool) -> io::Result<u16> {
+    if !obfs {
+        return Ok(mtu);
+    }
+    mtu.checked_add(SALAMANDER_SALT_LEN as u16)
+        .filter(|&mtu| mtu <= 65_527)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hysteria2 salamander requires quic_mtu <= 65519",
+            )
+        })
+}
+
 /// quinn `AsyncUdpSocket` for hysteria2 with optional salamander
 /// obfuscation and optional client-side port hopping (`mport`/`mhop`).
-///
-/// Built directly on a tokio socket (no GSO/GRO segmentation), so every
-/// `Transmit`/`RecvMeta` carries exactly one datagram to (de)obfuscate.
 #[derive(Debug)]
 pub(super) struct Hy2UdpSocket {
     // pub(super): hysteria2 tests construct the socket directly for the
     // obfuscated-server fixture.
     pub(super) socket: Arc<tokio::net::UdpSocket>,
+    pub(super) inner: quinn::udp::UdpSocketState,
     /// Salamander obfuscation password; `None` sends/receives plaintext.
     pub(super) obfs: Option<Arc<[u8]>>,
     pub(super) hop: Mutex<Option<HopState>>,
@@ -162,9 +243,11 @@ impl Hy2UdpSocket {
         hop: Option<(Vec<u16>, Duration)>,
     ) -> io::Result<Self> {
         let std_socket = crate::quic::marked_udp_socket(ipv6)?;
-        let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+        let socket = Arc::new(tokio::net::UdpSocket::from_std(std_socket)?);
+        let inner = quinn::udp::UdpSocketState::new((&*socket).into())?;
         Ok(Self {
-            socket: Arc::new(socket),
+            socket,
+            inner,
             obfs,
             hop: Mutex::new(hop.map(|(ports, interval)| HopState::new(ports, interval))),
         })
@@ -304,62 +387,39 @@ impl AsyncUdpSocket for Hy2UdpSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut count = 0;
-        for (buf, meta_slot) in bufs.iter_mut().zip(meta.iter_mut()) {
-            let mut read_buf = ReadBuf::new(&mut buf[..]);
-            match self.socket.poll_recv_from(cx, &mut read_buf) {
-                Poll::Ready(Ok(addr)) => {
-                    let len = match &self.obfs {
-                        Some(password) => salamander_open(password, read_buf.filled_mut()),
-                        None => Some(read_buf.filled().len()),
-                    };
-                    if let Some(len) = len {
-                        // With port hopping, DNAT on the server side rewrites
-                        // reply sources to the current hop port; present the
-                        // nominal remote to QUIC instead (see `HopState`).
-                        let addr = match self.hop.lock().as_ref().and_then(|h| h.base_port()) {
-                            Some(base) => SocketAddr::new(addr.ip(), base),
-                            None => addr,
-                        };
-                        *meta_slot = quinn::udp::RecvMeta {
-                            addr,
-                            len,
-                            stride: len,
-                            ecn: None,
-                            dst_ip: None,
-                        };
-                        count += 1;
-                    }
-                    // Malformed obfuscated packets are dropped.
+        loop {
+            std::task::ready!(self.socket.poll_recv_ready(cx))?;
+            match self.socket.try_io(tokio::io::Interest::READABLE, || {
+                self.inner.recv((&*self.socket).into(), bufs, meta)
+            }) {
+                Ok(count) => {
+                    let base_port = self.hop.lock().as_ref().and_then(|hop| hop.base_port());
+                    return Poll::Ready(Ok(prepare_received_datagrams(
+                        self.obfs.as_deref(),
+                        base_port,
+                        bufs,
+                        meta,
+                        count,
+                    )));
                 }
-                Poll::Ready(Err(e)) => {
-                    return if count == 0 {
-                        Poll::Ready(Err(e))
-                    } else {
-                        Poll::Ready(Ok(count))
-                    };
-                }
-                Poll::Pending => {
-                    return if count == 0 {
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(Ok(count))
-                    };
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        Poll::Ready(Ok(count))
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
-    /// The tokio socket does not set DONTFRAG; reporting `true` also keeps
-    /// quinn's MTU discovery off the obfuscated path (the +8 byte salt would
-    /// otherwise skew probe sizes).
+    /// Salamander adds bytes after Quinn selects a packet size, so its path
+    /// MTU assumptions must remain conservative.
     fn may_fragment(&self) -> bool {
         true
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.gro_segments()
     }
 }
 
@@ -374,8 +434,12 @@ pub(super) fn hy2_endpoint_factory(
         let socket = Arc::new(Hy2UdpSocket::new(ipv6, obfs.clone(), hop.clone())?);
         let runtime = quinn::default_runtime()
             .ok_or_else(|| io::Error::other("no async runtime available for QUIC"))?;
+        // EndpointConfig sizes Quinn's receive iovecs. Salamander's salt is
+        // stripped after this receive, so reserve it without changing QUIC's
+        // transport MTU.
+        let receive_mtu = hy2_endpoint_receive_mtu(mtu, obfs.is_some())?;
         Endpoint::new_with_abstract_socket(
-            crate::quic::endpoint_config_with_mtu(mtu)?,
+            crate::quic::endpoint_config_with_mtu(receive_mtu)?,
             None,
             socket,
             runtime,

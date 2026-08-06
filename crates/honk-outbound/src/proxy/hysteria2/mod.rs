@@ -58,7 +58,6 @@ use async_trait::async_trait;
 use honk_config::node::Node;
 use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
 use rand::RngExt;
-use tokio::io::ReadBuf;
 use tokio::sync::mpsc;
 use tracing::debug;
 
