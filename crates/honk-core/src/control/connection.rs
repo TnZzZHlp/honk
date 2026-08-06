@@ -114,6 +114,9 @@ pub(super) struct ControlPlaneHandle {
     pub(super) connection_tracker: Arc<ConnectionTracker>,
     /// Shared clash mode state (None when the clash API is disabled).
     pub(super) mode_state: Option<crate::mode::SharedModeState>,
+    /// Drop-and-reinject UDP post-decision offload switch, resolved once at
+    /// startup.
+    pub(super) udp_post_decision_offload: bool,
 }
 
 /// Check whether a connected TCP stream is still alive via SO_ERROR.
@@ -489,43 +492,8 @@ impl ControlPlaneHandle {
                 .map(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
                 .unwrap_or(true);
             if is_userspace_route {
-                let router = self.router.read().await;
-                if let Some(matched) = router.route_full(&conn_info) {
-                    let bitmaps = {
-                        let db = DOMAIN_BITMAPS.read();
-                        db.get(matched.rule_name).cloned().unwrap_or_default()
-                    };
-                    if !bitmaps.is_empty() {
-                        let mut merged = DomainRouting::default();
-                        for bm in &bitmaps {
-                            for (word, value) in merged.bitmap.iter_mut().zip(bm.bitmap) {
-                                *word |= value;
-                            }
-                        }
-                        let prefix_len = if original_dst.ip().is_ipv4() { 32 } else { 128 };
-                        let prefix = format!("{}/{}", original_dst.ip(), prefix_len);
-                        if let Ok(lpm_key) = cidr_to_lpm_key(&prefix) {
-                            let mut ebpf = self.ebpf.write().await;
-                            match ebpf.add_domain_ip_bitmap(&lpm_key, &merged) {
-                                Err(e) => {
-                                    debug!(
-                                        "Failed to update DOMAIN_ROUTING_MAP for {}: {}",
-                                        original_dst.ip(),
-                                        e
-                                    );
-                                }
-                                _ => {
-                                    debug!(
-                                        "DOMAIN_ROUTING_MAP updated: {} -> {} (rule '{}')",
-                                        original_dst.ip(),
-                                        domain,
-                                        matched.rule_name
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+                self.push_sniffed_domain_bitmap(&conn_info, domain, original_dst.ip())
+                    .await;
             }
         }
 
@@ -1385,13 +1353,44 @@ impl ControlPlaneHandle {
             }
         }
 
-        let mut quic_domain: Option<String> = None;
+        let mut quic_domain: Option<String>;
+        let sniff_terminal: bool;
+        let mut follower_rx = None;
         {
+            use crate::control::packet_sniffer::QuicSniffOutcome;
             let sniffer_key =
                 crate::control::packet_sniffer::PacketSnifferKey::new(client_addr, original_dst);
-            if !self.sniffer_pool.is_dcid_failed(&sniffer_key) {
-                quic_domain = self.sniffer_pool.feed_quic_initial(sniffer_key, &data);
+            let mut outcome = if self.sniffer_pool.is_dcid_failed(&sniffer_key) {
+                QuicSniffOutcome::NotQuic
+            } else {
+                self.sniffer_pool.feed_quic_initial(sniffer_key, &data)
+            };
+            // A fragmented ClientHello: collect the rest of the Initial
+            // flight from the follower queue before deciding.  Deciding on
+            // an Incomplete CH could offload or relay a flow whose SNI —
+            // still in flight — would have picked another outbound.
+            if matches!(outcome, QuicSniffOutcome::Incomplete) {
+                follower_rx = lease.take_queue_receiver();
+                if let Some(rx) = follower_rx.as_mut() {
+                    outcome = self.collect_initial_fragments(sniffer_key, rx).await;
+                }
             }
+            if matches!(outcome, QuicSniffOutcome::Incomplete) {
+                // Still unresolved within the budget.  The flow is confirmed
+                // QUIC (its Initial decrypted), so dropping is safe: the
+                // client retransmits into a fresh decision whose sniffer
+                // session already holds these fragments.  Relaying on an
+                // IP-only guess could pick the wrong outbound, offloading
+                // could bypass a domain rule — dropping is the only sound
+                // option.
+                debug!(
+                    "QUIC ClientHello unresolved within budget; dropping {} -> {} for retransmit",
+                    client_addr, original_dst
+                );
+                return Ok(());
+            }
+            sniff_terminal = outcome.is_terminal();
+            quic_domain = outcome.into_domain();
         }
         if matches!(dial_mode, DialMode::Domain)
             && let Some(domain) = &quic_domain
@@ -1447,6 +1446,50 @@ impl ControlPlaneHandle {
             (name.to_string(), must)
         };
         let outbound_name = self.apply_mode_override(outbound_name, must).await;
+
+        // Post-decision offload for confirmed-QUIC flows converging to
+        // direct: the flow leaves userspace without a single packet being
+        // relayed, so the server-visible 5-tuple never changes hands.
+        if sniff_terminal
+            && self
+                .try_offload_quic_flow(&tuples, &outbound_name, must, client_addr, original_dst)
+                .await
+        {
+            // Commit the handoff BEFORE claiming success: a plain lease drop
+            // would notify endpoint removal as UserspaceEndpointRetired and
+            // the removal worker would delete the conn_state that now
+            // anchors the offloaded flow.  A failed commit means the
+            // generation was retired mid-flight (reload) — do not claim the
+            // offload; the drop path unwinds the conn_state as usual.
+            if !lease.commit_offloaded() {
+                warn!(
+                    "UDP offload commit raced a generation retire for {} -> {}; offload unwound",
+                    client_addr, original_dst
+                );
+                return Ok(());
+            }
+            // Close the offload lifecycle when a sniffed domain drove the
+            // decision: once the conn_state is swept (120s idle), a
+            // mid-session packet is not an Initial and cannot be re-sniffed,
+            // so the route-time re-decision must find the domain's bitmap in
+            // DOMAIN_ROUTING_MAP — DomainKnown lets the kernel re-decide
+            // direct and offload at route time, with no userspace round-trip
+            // and no server-visible tuple change.  Only the offloaded path
+            // writes back: for a userspace-relayed flow a post-sweep kernel
+            // offload would switch the tuple mid-session.
+            if let Some(ref domain) = quic_domain {
+                let domain_drove_decision = handoff
+                    .as_ref()
+                    .map(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
+                    .unwrap_or(true)
+                    || reroute_by_sniffed_domain;
+                if domain_drove_decision {
+                    self.push_sniffed_domain_bitmap(&conn_info, domain, original_dst.ip())
+                        .await;
+                }
+            }
+            return Ok(());
+        }
 
         let matched_rule = {
             let router = self.router.read().await;
@@ -1664,9 +1707,13 @@ impl ControlPlaneHandle {
             ));
         }
 
-        let queue_rx = lease.take_queue_receiver().ok_or_else(|| {
-            anyhow::anyhow!("UDP initializer lost its bounded queue before driver start")
-        })?;
+        let queue_rx = match follower_rx {
+            // Already taken while collecting a fragmented ClientHello.
+            Some(rx) => rx,
+            None => lease.take_queue_receiver().ok_or_else(|| {
+                anyhow::anyhow!("UDP initializer lost its bounded queue before driver start")
+            })?,
+        };
         let mut driver = self.udp_pool.spawn_driver(
             client_addr,
             original_dst,
@@ -1699,8 +1746,6 @@ impl ControlPlaneHandle {
             self.stats.record_error(&outbound_name);
             return Err(error.into());
         }
-        self.maybe_offload_udp_flow(&tuples, &outbound_name, must, client_addr, original_dst)
-            .await;
         debug!(
             "Proxying UDP {} -> {} via {} (endpoint driver ready)",
             client_addr, original_dst, node.name
@@ -1708,32 +1753,135 @@ impl ControlPlaneHandle {
         Ok(())
     }
 
-    /// UDP post-decision kernel offload.  The flow's decision has fully
-    /// converged (routing, mode override, group selection) and the first
-    /// packet went out, so — unlike TCP, where the kernel must track
-    /// sequence state from the first byte — the flow may leave the
-    /// userspace datapath mid-stream: publish `ROUTING_META_FLAG_OFFLOAD`
-    /// on its conn_state and the `lan_ingress` established-UDP path passes
-    /// subsequent packets straight through.
+    /// After a userspace routing decision that used a sniffed domain, write
+    /// the matched domain rule's bitmap back into `DOMAIN_ROUTING_MAP` for
+    /// the destination IP, so the datapath can re-decide later flows to that
+    /// IP from the learned entry (DomainKnown) instead of userspace
+    /// sniffing.  Shared by the TCP sniff path and the UDP drop-and-reinject
+    /// offload; the entry lives in the same map and follows the same
+    /// lifecycle as DNS-learned routes (it survives conn_state sweeps).
+    /// Best-effort: a write failure is logged and never fails the flow.
+    async fn push_sniffed_domain_bitmap(
+        &self,
+        conn_info: &ConnectionInfo,
+        domain: &str,
+        dst_ip: std::net::IpAddr,
+    ) {
+        let (rule_name, bitmaps) = {
+            let router = self.router.read().await;
+            match router.route_full(conn_info) {
+                Some(matched) => {
+                    let rule_name = matched.rule_name.to_string();
+                    let bitmaps = {
+                        let db = DOMAIN_BITMAPS.read();
+                        db.get(&rule_name).cloned().unwrap_or_default()
+                    };
+                    (rule_name, bitmaps)
+                }
+                None => return,
+            }
+        };
+        if bitmaps.is_empty() {
+            return;
+        }
+        let mut merged = DomainRouting::default();
+        for bm in &bitmaps {
+            for (word, value) in merged.bitmap.iter_mut().zip(bm.bitmap) {
+                *word |= value;
+            }
+        }
+        let prefix_len = if dst_ip.is_ipv4() { 32 } else { 128 };
+        let prefix = format!("{dst_ip}/{prefix_len}");
+        let Ok(lpm_key) = cidr_to_lpm_key(&prefix) else {
+            return;
+        };
+        let mut ebpf = self.ebpf.write().await;
+        match ebpf.add_domain_ip_bitmap(&lpm_key, &merged) {
+            Ok(()) => debug!(
+                "DOMAIN_ROUTING_MAP updated: {} -> {} (rule '{}')",
+                dst_ip, domain, rule_name
+            ),
+            Err(error) => warn!(
+                "Failed to update DOMAIN_ROUTING_MAP for {} ({}): {}",
+                dst_ip, domain, error
+            ),
+        }
+    }
+
+    /// A fragmented ClientHello: feed queued follower Initials to the
+    /// sniffer until it resolves, or the packet/time budget runs out.
+    /// Fragments of one flight arrive back-to-back, so the budget is small
+    /// and the common single-Initial path never enters this loop.  Followers
+    /// consumed here are gone from the driver queue; a flow that proceeds
+    /// to the userspace relay relies on the client's retransmission for
+    /// them (the flow is confirmed QUIC at this point, so that is safe).
+    async fn collect_initial_fragments(
+        &self,
+        sniffer_key: crate::control::packet_sniffer::PacketSnifferKey,
+        rx: &mut tokio::sync::mpsc::Receiver<crate::control::udp_endpoint::QueuedDatagram>,
+    ) -> crate::control::packet_sniffer::QuicSniffOutcome {
+        use crate::control::packet_sniffer::QuicSniffOutcome;
+        const MAX_FRAGMENTS: u32 = 8;
+        const MAX_WAIT: Duration = Duration::from_millis(250);
+        let deadline = tokio::time::Instant::now() + MAX_WAIT;
+        let mut outcome = QuicSniffOutcome::Incomplete;
+        for _ in 0..MAX_FRAGMENTS {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(datagram)) => {
+                    outcome = self
+                        .sniffer_pool
+                        .feed_quic_initial(sniffer_key, datagram.payload());
+                    if !matches!(outcome, QuicSniffOutcome::Incomplete) {
+                        break;
+                    }
+                }
+                // Queue closed or budget exhausted.
+                _ => break,
+            }
+        }
+        outcome
+    }
+
+    /// UDP post-decision kernel offload via drop-and-reinject.  When the
+    /// flow's control-plane decision has fully converged (routing with the
+    /// sniffed domain, mode override) to `direct` and the sniff reached a
+    /// terminal confirmed-QUIC state (SNI extracted, or a complete
+    /// ClientHello without one — never an Incomplete CH), the flow is
+    /// released back to the kernel without userspace relaying a single
+    /// byte: publish `ROUTING_META_FLAG_OFFLOAD` on its conn_state and let
+    /// the caller commit the lease's `commit_offloaded` handoff, dropping
+    /// the in-flight Initial and any queued followers.  QUIC clients must
+    /// retransmit a lost Initial (RFC 9000), so the retransmission arrives
+    /// on the `lan_ingress` established-UDP path and passes straight
+    /// through; from the first server-seen packet onward the 5-tuple is the
+    /// client's own, never the engine's ephemeral socket.  The only cost is
+    /// one Initial RTO at flow setup.
     ///
-    /// The Ready endpoint is deliberately kept: it delivers the in-flight
-    /// first reply (a single-shot UDP exchange must not lose it) and is
-    /// then reclaimed by the normal idle reaper together with its tracker
-    /// entry — a `direct` endpoint holds no AnyTLS/QUIC resources, so
-    /// nothing leaks.  Subsequent packets no longer enter userspace at all,
-    /// so offloaded flows stop appearing in `/connections` and their rx
-    /// bytes are not counted (rx is accounted at `dae0_ingress`), exactly
-    /// like route-time `must`-direct offload.  After 120s of silence the
-    /// conn_state is swept and the next datagram simply repeats this
-    /// decision-and-offload cycle.
-    async fn maybe_offload_udp_flow(
+    /// Non-QUIC flows are never offloaded here: they have no retransmission
+    /// guarantee, so dropping their first datagram could lose it — they keep
+    /// the full userspace relay.  No endpoint, tracker entry, or stats
+    /// connection is created on this path (the branch runs before any of
+    /// them exist), so nothing userspace-side is left frozen behind an
+    /// offloaded flow.  After 120s of silence the conn_state is swept and
+    /// the next Initial simply repeats this decide-drop-reinject cycle.
+    ///
+    /// Returns `true` when the offload bit was published and the caller must
+    /// commit the handoff and return.  A failed or impossible conn_state
+    /// write falls back to the ordinary userspace relay (`false`).
+    async fn try_offload_quic_flow(
         &self,
         tuples: &TuplesKey,
         outbound_name: &str,
         must: bool,
         client_addr: SocketAddr,
         original_dst: SocketAddr,
-    ) {
+    ) -> bool {
+        // Opt-in while the semantics bed in, parsed once at startup.
+        // Route-time must-direct offload is unaffected (kernel path from
+        // packet one).
+        if !self.udp_post_decision_offload {
+            return false;
+        }
         // Evaluate the predicate before the await: the read guard is !Send.
         let allowed = {
             let mode = self.mode_state.as_ref().map(|state| state.read());
@@ -1746,29 +1894,36 @@ impl ControlPlaneHandle {
             )
         };
         if !allowed {
-            return;
+            return false;
         }
-        // Best-effort: a write failure forfeits only the offload, the flow
-        // keeps working through userspace.
         match self.ebpf.write().await.offload_udp_flow(tuples) {
-            Ok(true) => debug!(
-                network = "udp",
-                outbound = %outbound_name,
-                ip = %original_dst,
-                src = %client_addr,
-                ebpf_offload = true,
-                "UDP offloaded to eBPF: {} -> {}",
-                client_addr,
-                original_dst,
-            ),
-            Ok(false) => trace!(
-                "UDP offload skipped, no published conn_state: {} -> {}",
-                client_addr, original_dst,
-            ),
-            Err(error) => warn!(
-                "UDP offload write failed for {} -> {}; staying in userspace: {}",
-                client_addr, original_dst, error
-            ),
+            Ok(true) => {
+                debug!(
+                    network = "udp",
+                    outbound = %outbound_name,
+                    ip = %original_dst,
+                    src = %client_addr,
+                    ebpf_offload = true,
+                    "QUIC flow offloaded to eBPF, Initial dropped for retransmit: {} -> {}",
+                    client_addr,
+                    original_dst,
+                );
+                true
+            }
+            Ok(false) => {
+                trace!(
+                    "UDP offload skipped, no published conn_state: {} -> {}",
+                    client_addr, original_dst,
+                );
+                false
+            }
+            Err(error) => {
+                warn!(
+                    "UDP offload write failed for {} -> {}; staying in userspace: {}",
+                    client_addr, original_dst, error
+                );
+                false
+            }
         }
     }
 

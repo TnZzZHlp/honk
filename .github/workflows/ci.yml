@@ -63,11 +63,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-07-20 # pinned: keep the nightly the eBPF build was verified with
           components: rust-src, llvm-tools
       - name: Install bpf-linker
-        run: cargo install bpf-linker
+        run: cargo install bpf-linker --version 0.10.3  # pinned: keep the version the eBPF build was verified with
       - name: Point eBPF .cargo/config at the installed bpf-linker
         run: |
           sed -i 's|linker=/root/.cargo/bin/bpf-linker-wrapper|linker=bpf-linker|' \
@@ -75,7 +76,7 @@ jobs:
       - name: Build eBPF object
         run: |
           cd crates/honk-ebpf
-          cargo +nightly build --release -Zbuild-std=core --target bpfel-unknown-none
+          cargo +nightly-2026-07-20 build --release -Zbuild-std=core --target bpfel-unknown-none
       # aya refuses objects without BTF ("no BTF parsed for object") — fail
       # here instead of at runtime on a gateway.
       - name: Verify eBPF object has BTF
