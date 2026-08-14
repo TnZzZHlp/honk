@@ -37,43 +37,33 @@ use tracing::{info, warn};
 /// Raise the soft descriptor limit toward the hard maximum, then return the
 /// one startup snapshot used to size every control-plane descriptor owner.
 fn raise_nofile_rlimit() -> anyhow::Result<usize> {
-    use std::io::Error;
+    use nix::sys::resource::{RLIM_INFINITY, Resource, getrlimit, setrlimit};
 
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        anyhow::bail!("getrlimit(RLIMIT_NOFILE): {}", Error::last_os_error());
-    }
-
-    let original_soft = limit.rlim_cur;
-    let desired_soft = if limit.rlim_max == libc::RLIM_INFINITY {
+    let (original_soft, hard) = getrlimit(Resource::RLIMIT_NOFILE)
+        .map_err(|error| anyhow::anyhow!("getrlimit(RLIMIT_NOFILE): {error}"))?;
+    let desired_soft = if hard == RLIM_INFINITY {
         1_048_576
     } else {
-        limit.rlim_max
+        hard
     };
     let active_soft = if original_soft < desired_soft {
-        limit.rlim_cur = desired_soft;
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
-            info!(
-                "Raised NOFILE rlimit to {} (hard={})",
-                desired_soft, limit.rlim_max
-            );
-            desired_soft
-        } else {
-            warn!(
-                "Failed to raise NOFILE rlimit to {}: {}; using soft limit {}",
-                desired_soft,
-                Error::last_os_error(),
+        match setrlimit(Resource::RLIMIT_NOFILE, desired_soft, hard) {
+            Ok(()) => {
+                info!("Raised NOFILE rlimit to {} (hard={})", desired_soft, hard);
+                desired_soft
+            }
+            Err(error) => {
+                warn!(
+                    "Failed to raise NOFILE rlimit to {}: {}; using soft limit {}",
+                    desired_soft, error, original_soft
+                );
                 original_soft
-            );
-            original_soft
+            }
         }
     } else {
         info!(
             "NOFILE rlimit already {} (soft) / {} (hard)",
-            original_soft, limit.rlim_max
+            original_soft, hard
         );
         original_soft
     };
@@ -93,18 +83,15 @@ pub(crate) struct ConfiguredInterfaces {
 
 #[cfg(feature = "ebpf")]
 pub(crate) fn configured_interfaces(config: &honk_config::Config) -> ConfiguredInterfaces {
-    let lan: Vec<String> = config
-        .global
-        .lan_interface
-        .iter()
-        .map(|name| resolve_interface(name))
-        .collect();
-    let wan: Vec<String> = config
-        .global
-        .wan_interface
-        .iter()
-        .map(|name| resolve_interface(name))
-        .collect();
+    let default_interface = detect_default_interface();
+    let lan = resolve_configured_interface_names(
+        &config.global.lan_interface,
+        default_interface.as_deref(),
+    );
+    let wan = resolve_configured_interface_names(
+        &config.global.wan_interface,
+        default_interface.as_deref(),
+    );
     let single_homed = !wan.is_empty() && lan.iter().any(|name| wan.contains(name));
     ConfiguredInterfaces {
         lan,
@@ -113,17 +100,28 @@ pub(crate) fn configured_interfaces(config: &honk_config::Config) -> ConfiguredI
     }
 }
 
-/// Resolve an interface name, expanding `"auto"` or empty to the default route interface.
+/// Resolve an interface list against one default-route snapshot. An unresolved
+/// `auto` entry stays pending instead of binding the datapath to loopback.
 #[cfg(feature = "ebpf")]
-pub(crate) fn resolve_interface(name: &str) -> String {
-    if name == "auto" || name.is_empty() {
-        detect_default_interface().unwrap_or_else(|| {
-            warn!("could not detect default route interface; falling back to 'lo'");
-            "lo".to_string()
-        })
-    } else {
-        name.to_string()
+pub(crate) fn resolve_configured_interface_names(
+    configured: &[String],
+    default_interface: Option<&str>,
+) -> Vec<String> {
+    let mut resolved = Vec::with_capacity(configured.len());
+    for name in configured {
+        let name = if name == "auto" || name.is_empty() {
+            let Some(default_interface) = default_interface else {
+                continue;
+            };
+            default_interface
+        } else {
+            name.as_str()
+        };
+        if !resolved.iter().any(|existing| existing == name) {
+            resolved.push(name.to_string());
+        }
     }
+    resolved
 }
 
 /// Detect the interface used by the IPv4 default route.
@@ -132,29 +130,7 @@ pub(crate) fn resolve_interface(name: &str) -> String {
 /// Parses `/proc/net/route` and returns the interface with destination
 /// `00000000` and mask `00000000` and the lowest metric.
 fn detect_default_interface() -> Option<String> {
-    let content = std::fs::read_to_string("/proc/net/route").ok()?;
-    let mut best: Option<(u32, String)> = None;
-    for line in content.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 8 {
-            continue;
-        }
-        let iface = parts[0];
-        let dest = parts[1];
-        let mask = parts[7];
-        if dest != "00000000" || mask != "00000000" {
-            continue;
-        }
-        let metric = parts[6].parse::<u32>().unwrap_or(u32::MAX);
-        let better = match &best {
-            None => true,
-            Some((m, _)) => metric < *m,
-        };
-        if better {
-            best = Some((metric, iface.to_string()));
-        }
-    }
-    best.map(|(_, iface)| iface)
+    honk_config::config::default_route_interface()
 }
 
 /// Default eBPF object file embedded into the binary.
@@ -185,12 +161,14 @@ pub enum ClashCommand {
         #[arg(short, long)]
         url: Option<String>,
     },
+    /// Ask the running instance to reload its configured file
+    Reload,
 }
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Cli {
-    /// Clash-style subcommand (mode, proxy, delay)
+    /// Subcommand (reload, mode, proxy, delay)
     #[command(subcommand)]
     pub command: Option<ClashCommand>,
 
@@ -220,9 +198,13 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
     use std::net::ToSocketAddrs;
     use std::time::Duration;
 
-    let cmd = cli.command.as_ref().expect("clash subcommand required");
+    let cmd = cli.command.as_ref().expect("subcommand required");
 
     match cmd {
+        ClashCommand::Reload => {
+            let pid = request_reload(std::path::Path::new(INSTANCE_LOCK_PATH))?;
+            println!("Reload requested for honk-core process {pid}");
+        }
         ClashCommand::Mode { mode } => {
             let valid_modes = ["rule", "global", "direct"];
             if !valid_modes.contains(&mode.as_str()) {
@@ -286,7 +268,69 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// to 90s for the previous instance to exit, then fails loudly.
+const INSTANCE_LOCK_PATH: &str = "/run/honk-core.lock";
+
+fn publish_instance_pid(file: &mut std::fs::File) -> anyhow::Result<()> {
+    use std::io::Write;
+
+    file.set_len(0)
+        .map_err(|error| anyhow::anyhow!("truncate instance lock: {error}"))?;
+    writeln!(file, "{}", std::process::id())
+        .map_err(|error| anyhow::anyhow!("write instance PID: {error}"))
+}
+
+fn running_instance_pid(path: &std::path::Path) -> anyhow::Result<libc::pid_t> {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "no running honk-core instance; {} does not exist",
+                path.display()
+            )
+        } else {
+            anyhow::anyhow!("open instance lock {}: {error}", path.display())
+        }
+    })?;
+    let mut file = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(_) => anyhow::bail!("no running honk-core instance holds {}", path.display()),
+        Err((file, error)) if error == nix::errno::Errno::EWOULDBLOCK => file,
+        Err((_, error)) => {
+            anyhow::bail!("inspect instance lock {}: {error}", path.display())
+        }
+    };
+    let mut value = String::new();
+    file.read_to_string(&mut value)
+        .map_err(|error| anyhow::anyhow!("read instance lock {}: {error}", path.display()))?;
+    let value = value.trim();
+    if value.is_empty() {
+        anyhow::bail!(
+            "running honk-core instance has no PID in {}; restart it with this binary",
+            path.display()
+        );
+    }
+    let pid = value
+        .parse::<libc::pid_t>()
+        .map_err(|error| anyhow::anyhow!("invalid instance PID in {}: {error}", path.display()))?;
+    if pid <= 0 {
+        anyhow::bail!("invalid instance PID {pid} in {}", path.display());
+    }
+    Ok(pid)
+}
+
+fn request_reload(path: &std::path::Path) -> anyhow::Result<libc::pid_t> {
+    let pid = running_instance_pid(path)?;
+    // SAFETY: libc::kill has no pointer or lifetime requirements.
+    if unsafe { libc::kill(pid, libc::SIGHUP) } == -1 {
+        anyhow::bail!(
+            "send SIGHUP to honk-core process {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(pid)
+}
+
 /// Take the process-wide instance lock: the datapath uses fixed names
 /// (dae0, daens, TC hooks) and a stopping instance's cleanup destroys
 /// them, so a second instance must never start while the first is still
@@ -299,7 +343,7 @@ fn acquire_instance_lock(
 ) -> anyhow::Result<nix::fcntl::Flock<std::fs::File>> {
     use nix::fcntl::{Flock, FlockArg};
     // /run (not the bpffs pin root, which rejects regular files).
-    let path = std::path::PathBuf::from("/run/honk-core.lock");
+    let path = std::path::PathBuf::from(INSTANCE_LOCK_PATH);
     let mut file = std::fs::File::options()
         .create(true)
         .truncate(false)
@@ -311,7 +355,10 @@ fn acquire_instance_lock(
     let mut logged = false;
     loop {
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-            Ok(flock) => return Ok(flock),
+            Ok(mut flock) => {
+                publish_instance_pid(&mut flock)?;
+                return Ok(flock);
+            }
             Err((f, _)) if std::time::Instant::now() < deadline => {
                 file = f; // the failed lock hands the file back for the retry
                 if !logged {
@@ -335,12 +382,35 @@ fn acquire_instance_lock(
     }
 }
 
+fn validate_udp_nfqueue_runtime(enabled: bool, mock_ebpf: bool) -> anyhow::Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    if mock_ebpf {
+        anyhow::bail!("experimental.udp_nfqueue requires the real eBPF backend");
+    }
+    #[cfg(not(feature = "ebpf"))]
+    anyhow::bail!("experimental.udp_nfqueue requires a build with the ebpf feature");
+    #[cfg(feature = "ebpf")]
+    Ok(())
+}
+
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // Load the configuration before initializing logging so `log_level` in
     // the config file is honored (previously only --debug/RUST_LOG had any
     // effect and config log_level was silently ignored).
     let mut config = Config::from_file(cli.config.to_str().unwrap())?;
     config.validate()?;
+    validate_udp_nfqueue_runtime(config.experimental.udp_nfqueue.enabled, cli.mock_ebpf)?;
+    honk_config::paths::set_data_dir(PathBuf::from(&config.global.data_dir)).map_err(
+        |requested| {
+            anyhow::anyhow!(
+                "runtime data directory is already {}; cannot switch to {}",
+                honk_config::paths::data_dir().display(),
+                requested.display()
+            )
+        },
+    )?;
     // Make `direct`/`block` usable as group members without declaring them
     // in the config (Direct/Block protocols → DirectHandler/BlockHandler).
     config.ensure_builtin_nodes();
@@ -372,6 +442,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
 
     info!("honk-core v{} starting", env!("CARGO_PKG_VERSION"));
     info!("Config: {}", cli.config.display());
+    info!(directory = %honk_config::paths::data_dir().display(), "Runtime data directory configured");
 
     let effective_nofile = match raise_nofile_rlimit() {
         Ok(limit) => limit,
@@ -394,28 +465,75 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         info!("Bootstrap resolver: {}", config.global.bootstrap_resolver);
     }
 
-    // Fetch any configured subscriptions concurrently with a 5-second
-    // startup deadline.  Subscriptions that complete within the deadline are
-    // merged before the control plane starts; pending ones keep fetching in
-    // the background and are merged through the command channel
-    // (ControlCommand::MergeSubscription) once they complete, alongside the
-    // periodic refreshes scheduled at each subscription's update_interval.
+    // A valid stored body makes network refresh non-blocking for startup.
+    // Missing subscriptions still get the bounded first-fetch grace period;
+    // every fetch continues in the background after the control plane starts.
+    let subscription_store = if config.global.store_subscribe {
+        match subscription::SubscriptionStore::in_data_dir() {
+            Ok(store) => {
+                info!(directory = %store.root().display(), "Subscription store ready");
+                Some(store)
+            }
+            Err(error) => {
+                warn!(%error, "Subscription store unavailable; continuing without persistence");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut sub_manager: Option<std::sync::Arc<subscription::SubscriptionManager>> = None;
     let mut late_sub_rx = None;
-    let mut subscriptions = Vec::new();
-    if !config.subscriptions.is_empty() {
+    let subscriptions: Vec<_> = config
+        .subscriptions
+        .iter()
+        .filter(|sub| sub.enabled)
+        .cloned()
+        .collect();
+    if !subscriptions.is_empty() {
         let manager = std::sync::Arc::new(subscription::SubscriptionManager::new()?);
-        subscriptions = config.subscriptions.clone();
         let sub_count = subscriptions.len();
+        let mut requires_network = std::collections::HashSet::new();
+
+        for (index, sub) in subscriptions.iter().enumerate() {
+            let Some(store) = subscription_store.as_ref() else {
+                requires_network.insert(index);
+                continue;
+            };
+            match store.load_nodes(sub).await {
+                Ok(Some(nodes)) => {
+                    info!(
+                        subscription = %sub.name,
+                        nodes = nodes.len(),
+                        "Restored subscription"
+                    );
+                    config
+                        .nodes
+                        .retain(|node| node.subscription_id != Some(sub.id));
+                    config.nodes.extend(nodes);
+                }
+                Ok(None) => {
+                    requires_network.insert(index);
+                }
+                Err(error) => {
+                    warn!(
+                        subscription = %sub.name,
+                        %error,
+                        "Failed to restore subscription"
+                    );
+                    requires_network.insert(index);
+                }
+            }
+        }
 
         let (results_tx, mut results_rx) = tokio::sync::mpsc::unbounded_channel();
-        for sub in &subscriptions {
-            let sub = sub.clone();
+        for (index, sub) in subscriptions.iter().cloned().enumerate() {
             let manager = manager.clone();
+            let store = subscription_store.clone();
             let tx = results_tx.clone();
             tokio::spawn(async move {
-                let result = manager.fetch(&sub).await;
-                let _ = tx.send((sub, result));
+                let result = manager.fetch_and_store(&sub, store.as_ref()).await;
+                let _ = tx.send((index, sub, result));
             });
         }
         drop(results_tx);
@@ -424,16 +542,25 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         tokio::pin!(deadline);
 
         let mut received = 0usize;
-        loop {
+        while !requires_network.is_empty() {
             tokio::select! {
                 result = results_rx.recv() => {
                     match result {
-                        Some((sub, Ok(nodes))) => {
-                            info!("Subscription '{}' fetched {} nodes", sub.name, nodes.len());
+                        Some((index, sub, Ok(nodes))) => {
+                            info!(
+                                subscription = %sub.name,
+                                nodes = nodes.len(),
+                                "Subscription fetched"
+                            );
+                            config
+                                .nodes
+                                .retain(|node| node.subscription_id != Some(sub.id));
                             config.nodes.extend(nodes);
+                            requires_network.remove(&index);
                         }
-                        Some((sub, Err(e))) => {
-                            warn!("Failed to fetch subscription '{}': {}", sub.name, e);
+                        Some((index, sub, Err(error))) => {
+                            warn!(subscription = %sub.name, %error, "Failed to fetch subscription");
+                            requires_network.remove(&index);
                         }
                         None => break,
                     }
@@ -441,22 +568,19 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 _ = &mut deadline => {
                     info!(
-                        "Subscription fetch deadline reached ({}/{} complete); starting control plane",
-                        received, sub_count
+                        received,
+                        total = sub_count,
+                        "Subscription fetch deadline reached; starting control plane"
                     );
                     break;
                 }
             }
         }
 
-        // Subscriptions still in flight keep their fetch tasks alive; the
-        // receiver is handed to a background forwarder (spawned once the
-        // command channel exists) that merges each result into the running
-        // control plane.
         if received < sub_count {
             info!(
-                "{} subscription(s) still fetching in background; nodes will merge when ready",
-                sub_count - received
+                pending = sub_count - received,
+                "Subscriptions still refreshing in background"
             );
             late_sub_rx = Some(results_rx);
         }
@@ -467,8 +591,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // config — not just when subscriptions delivered nodes — because groups
     // defined with `filter:` (or with no filter at all, meaning "all nodes")
     // would otherwise end up with an empty member list for static configs.
-    // The merge is idempotent (existing IDs are kept, no duplicates).
-    honk_config::parser::resolve_group_filters(&mut config.groups, &config.nodes);
+    // Filter-backed membership is rebuilt from the current node provenance.
+    honk_config::parser::resolve_group_filters(
+        &mut config.groups,
+        &config.nodes,
+        &config.subscriptions,
+    );
     for group in &config.groups {
         info!(
             "Group '{}' resolved {} node(s)",
@@ -487,15 +615,28 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let mock_mode = cli.mock_ebpf || cfg!(not(feature = "ebpf"));
     #[cfg(feature = "ebpf")]
     let configured_ifaces = configured_interfaces(&config);
+    #[cfg(feature = "ebpf")]
+    if !mock_mode
+        && detect_default_interface().is_none()
+        && config
+            .global
+            .lan_interface
+            .iter()
+            .chain(&config.global.wan_interface)
+            .any(|name| name == "auto" || name.is_empty())
+    {
+        warn!(
+            "default route unavailable; auto interface binding is pending until a network route appears"
+        );
+    }
 
-    // Singleton guard: the datapath uses fixed names (dae0, daens, TC
-    // hooks), and a stopping instance's cleanup destroys them. A second
-    // instance that starts while the first is still draining would have
-    // its fresh datapath ripped out from under it by that cleanup —
-    // silently, minutes later (the restart race that hung the lab for a
-    // day). Take an exclusive flock for the process lifetime; a second
-    // instance waits for the first to fully exit instead of overlapping.
-    let _instance_lock = acquire_instance_lock(&cli.bpf_pin_root)?;
+    // Only the real datapath owns fixed dae0/daens/TC resources. Mock mode
+    // must remain usable without access to the process-global /run lock.
+    let _instance_lock = if mock_mode {
+        None
+    } else {
+        Some(acquire_instance_lock(&cli.bpf_pin_root)?)
+    };
 
     // Create dae0 veth BEFORE eBPF load so PARAM.dae0_ifindex is correct.
     // dae0peer stays in the host namespace during the dae0 attach, then moves
@@ -538,8 +679,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 
     #[cfg(feature = "ebpf")]
-    let mut attached_ifaces: std::collections::HashMap<String, (u32, ebpf::DynamicHooks)> =
-        Default::default();
+    let mut attached_ifaces: ebpf::real::AttachedMap = Default::default();
     let mut ebpf_backend: Box<dyn ebpf::EbpfBackend> = if cli.mock_ebpf {
         info!("Using mock eBPF backend");
         Box::new(ebpf::mock::MockEbpfBackend::new())
@@ -584,13 +724,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             {
                 attached_ifaces.insert(
                     primary_lan.to_string(),
-                    (
-                        i,
-                        ebpf::DynamicHooks {
-                            ingress: true,
-                            egress: !single_homed,
+                    ebpf::real::AttachedInterface {
+                        ifindex: i,
+                        role: if single_homed {
+                            ebpf::IfaceRole::LanWan
+                        } else {
+                            ebpf::IfaceRole::Lan
                         },
-                    ),
+                        hooks: ebpf::DynamicHooks {
+                            ingress: true,
+                            egress: true,
+                        },
+                    },
                 );
             }
             if !single_homed
@@ -599,20 +744,32 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             {
                 attached_ifaces.insert(
                     primary_wan.to_string(),
-                    (
-                        i,
-                        ebpf::DynamicHooks {
+                    ebpf::real::AttachedInterface {
+                        ifindex: i,
+                        role: ebpf::IfaceRole::Wan,
+                        hooks: ebpf::DynamicHooks {
                             ingress: true,
                             egress: true,
                         },
-                    ),
+                    },
                 );
             }
             for extra_lan in lan_ifnames.iter().skip(1) {
                 match backend.attach_lan(extra_lan, single_homed) {
                     Ok(hooks) => {
                         if let Some(i) = ifindex_of(extra_lan) {
-                            attached_ifaces.insert(extra_lan.clone(), (i, hooks));
+                            attached_ifaces.insert(
+                                extra_lan.clone(),
+                                ebpf::real::AttachedInterface {
+                                    ifindex: i,
+                                    role: if single_homed && wan_ifnames.contains(extra_lan) {
+                                        ebpf::IfaceRole::LanWan
+                                    } else {
+                                        ebpf::IfaceRole::Lan
+                                    },
+                                    hooks,
+                                },
+                            );
                         }
                     }
                     Err(e) => warn!("Failed to attach LAN programs to {}: {}", extra_lan, e),
@@ -634,7 +791,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 if (hooks.ingress || hooks.egress)
                     && let Some(i) = ifindex_of(extra_wan)
                 {
-                    attached_ifaces.insert(extra_wan.clone(), (i, hooks));
+                    attached_ifaces.insert(
+                        extra_wan.clone(),
+                        ebpf::real::AttachedInterface {
+                            ifindex: i,
+                            role: ebpf::IfaceRole::Wan,
+                            hooks,
+                        },
+                    );
                 }
             }
 
@@ -763,10 +927,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             dns_cache,
             dns_router,
         )
+        .with_timeouts(
+            std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
+            std::time::Duration::from_millis(config.global.connect_timeout_ms),
+        )
         .with_strategy(config.dns.strategy.clone())
         .with_cache_enabled(config.dns.cache.enabled)
         .with_cache_ttl(config.dns.cache.ttl.min(u64::from(u32::MAX)) as u32)
-        .with_policy_from_config(&config.dns)?,
+        .with_policy_from_config(&config.dns)?
+        .with_hosts_from_config(&config.dns)?,
     );
     info!("DNS forwarder ready");
 
@@ -785,6 +954,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         ebpf::real::IfaceWatcher::spawn(
             control_plane.ebpf_handle(),
             control_plane.config_handle(),
+            control_plane.command_sender(),
             attached_ifaces,
         )
     } else {
@@ -801,108 +971,109 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // Persistent cache (selector choices, clash mode): opens cache.db when
     // `experimental.cache_file` is enabled, restores Selector choices, and
     // wires change persistence into the group manager.
-    let config_dir = cli.config.parent().and_then(|p| p.to_str());
-    control_plane.init_cache_db(config_dir).await;
+    control_plane.init_cache_db(cli.config.parent()).await;
+
+    #[cfg(feature = "clash-api")]
+    let clash_cfg = control_plane
+        .config_handle()
+        .read()
+        .await
+        .experimental
+        .clash_api
+        .clone();
+    let cache_db = control_plane.cache_db();
+    #[cfg(feature = "clash-api")]
+    let mode = cache_db
+        .as_ref()
+        .and_then(|db| db.load_clash_mode())
+        .and_then(|mode| mode::ModeState::normalize(&mode))
+        .or_else(|| mode::ModeState::normalize(&clash_cfg.default_mode))
+        .unwrap_or_else(|| "Rule".to_string());
+    #[cfg(not(feature = "clash-api"))]
+    let mode = "Rule".to_string();
+    let default_selection = {
+        let config = control_plane.config_handle();
+        let config = config.read().await;
+        config
+            .groups
+            .first()
+            .map(|group| group.name.clone())
+            .unwrap_or_else(|| "Proxy".to_string())
+    };
+    let global_selection = cache_db
+        .as_ref()
+        .and_then(|db| db.load_selector_choice("GLOBAL"))
+        .unwrap_or(default_selection);
+    let mode_state: mode::SharedModeState = std::sync::Arc::new(parking_lot::RwLock::new(
+        mode::ModeState::new(&mode, global_selection),
+    ));
+    control_plane.set_mode_state(mode_state.clone());
+    control_plane.start_datapath_flags_coordinator()?;
 
     // Starts only when external_controller is configured; bind/parse
     // failures are logged and never abort startup.
     #[cfg(feature = "clash-api")]
-    {
-        let clash_cfg = control_plane
-            .config_handle()
-            .read()
-            .await
-            .experimental
-            .clash_api
-            .clone();
-        if !clash_cfg.external_controller.is_empty() {
-            // Restore persisted clash mode and GLOBAL selection from
-            // cache.db; fall back to the configured defaults.
-            let cache_db = control_plane.cache_db();
-            let mode = cache_db
-                .as_ref()
-                .and_then(|db| db.load_clash_mode())
-                .and_then(|m| mode::ModeState::normalize(&m))
-                .or_else(|| mode::ModeState::normalize(&clash_cfg.default_mode))
-                .unwrap_or_else(|| "Rule".to_string());
-            let default_selection = {
-                let config = control_plane.config_handle();
-                let config = config.read().await;
-                config
-                    .groups
-                    .first()
-                    .map(|g| g.name.clone())
-                    .unwrap_or_else(|| "Proxy".to_string())
-            };
-            let global_selection = cache_db
-                .as_ref()
-                .and_then(|db| db.load_selector_choice("GLOBAL"))
-                .unwrap_or(default_selection);
-            let mode_state: mode::SharedModeState = std::sync::Arc::new(parking_lot::RwLock::new(
-                mode::ModeState::new(&mode, global_selection),
-            ));
-            control_plane.set_mode_state(mode_state.clone());
-
-            // Accept "host:port"; a bare ":port" listens on all interfaces.
-            let listen_str = if clash_cfg.external_controller.starts_with(':') {
-                format!("0.0.0.0{}", clash_cfg.external_controller)
-            } else {
-                clash_cfg.external_controller.clone()
-            };
-            match listen_str.parse::<std::net::SocketAddr>() {
-                Ok(listen) => {
-                    let stream_samplers = std::sync::Arc::new(clash_api::StreamSamplers::new());
-                    let state = std::sync::Arc::new(clash_api::ClashState {
-                        config: control_plane.config_handle(),
-                        stats: control_plane.stats_handle(),
-                        alive_set: control_plane.alive_set(),
-                        group_manager: control_plane.group_manager(),
-                        cache_db: control_plane.cache_db(),
-                        connection_tracker: control_plane.connection_tracker(),
-                        proxy_registry: control_plane.proxy_registry(),
-                        runtime_registry: control_plane.runtime_registry(),
-                        mode_state,
-                        ebpf: control_plane.ebpf_handle(),
-                        direct_offload_static: control_plane.direct_offload_static_handle(),
-                        secret: clash_cfg.secret.clone(),
-                        connection_pool: control_plane.connection_pool(),
-                        external_ui: clash_cfg.external_ui.clone(),
-                        router: control_plane.traffic_router(),
-                        log_handle: clash_log_handle.clone(),
-                        dns_service: control_plane.dns_service(),
-                        stream_samplers,
-                    });
-                    tokio::spawn(clash_api::serve(state, listen));
-                }
-                Err(e) => {
-                    warn!(
-                        "invalid clash_api external_controller '{}': {}",
-                        clash_cfg.external_controller, e
-                    );
-                }
+    if !clash_cfg.external_controller.is_empty() {
+        let external_ui = if clash_cfg.external_ui.is_empty() {
+            String::new()
+        } else {
+            honk_config::paths::resolve_dependency_path(&clash_cfg.external_ui)
+                .to_string_lossy()
+                .into_owned()
+        };
+        // Accept "host:port"; a bare ":port" listens on all interfaces.
+        let listen_str = if clash_cfg.external_controller.starts_with(':') {
+            format!("0.0.0.0{}", clash_cfg.external_controller)
+        } else {
+            clash_cfg.external_controller.clone()
+        };
+        match listen_str.parse::<std::net::SocketAddr>() {
+            Ok(listen) => {
+                let stream_samplers = std::sync::Arc::new(clash_api::StreamSamplers::new());
+                let state = std::sync::Arc::new(clash_api::ClashState {
+                    config: control_plane.config_handle(),
+                    stats: control_plane.stats_handle(),
+                    alive_set: control_plane.alive_set(),
+                    group_manager: control_plane.group_manager(),
+                    cache_db: control_plane.cache_db(),
+                    connection_tracker: control_plane.connection_tracker(),
+                    proxy_registry: control_plane.proxy_registry(),
+                    runtime_registry: control_plane.runtime_registry(),
+                    mode_state,
+                    datapath_flags: control_plane
+                        .datapath_flags_handle()
+                        .expect("datapath flags writer started above"),
+                    secret: clash_cfg.secret.clone(),
+                    connection_pool: control_plane.connection_pool(),
+                    external_ui,
+                    router: control_plane.traffic_router(),
+                    log_handle: clash_log_handle.clone(),
+                    dns_service: control_plane.dns_service(),
+                    stream_samplers,
+                });
+                tokio::spawn(clash_api::serve(state, listen));
+            }
+            Err(error) => {
+                warn!(
+                    "invalid clash_api external_controller '{}': {}",
+                    clash_cfg.external_controller, error
+                );
             }
         }
     }
 
-    info!("Control plane ready, starting accept loop");
-
-    // Signal systemd that the service is ready (Type=notify / NotifyAccess=all)
-    #[cfg(target_os = "linux")]
-    if let Err(e) = libsystemd::daemon::notify(false, &[libsystemd::daemon::NotifyState::Ready]) {
-        warn!("sd_notify failed: {}", e);
-    }
+    info!("Starting control plane listeners and accept loop");
 
     let cmd_tx = control_plane.command_sender();
 
-    // Late startup fetches and periodic refreshes both deliver nodes through
-    // the command channel, where they merge into the running config via the
-    // same serialized rebuild path as SIGHUP reloads. Subscription nodes
-    // live in memory only and are never written back to the config file.
+    // Late startup fetches and periodic refreshes both persist validated raw
+    // bodies before delivering nodes through the serialized rebuild path.
+    // Subscription nodes are never written back to the config file.
     let mut sub_tasks = Vec::new();
     if let Some(mut rx) = late_sub_rx {
         let merge_tx = cmd_tx.clone();
         sub_tasks.push(tokio::spawn(async move {
-            while let Some((sub, result)) = rx.recv().await {
+            while let Some((_index, sub, result)) = rx.recv().await {
                 match result {
                     Ok(nodes) => {
                         info!(
@@ -940,10 +1111,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             let sub = sub.clone();
             let manager = manager.clone();
             let merge_tx = cmd_tx.clone();
+            let store = subscription_store.clone();
             sub_tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(sub.update_interval)).await;
-                    match manager.fetch(&sub).await {
+                    match manager.fetch_and_store(&sub, store.as_ref()).await {
                         Ok(nodes) => {
                             info!(
                                 "Subscription '{}' refreshed: {} nodes",
@@ -979,6 +1151,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let config_path = cli.config.clone();
     let reload_tx = cmd_tx.clone();
     let config_handle = control_plane.config_handle();
+    let reload_subscription_store = subscription_store.clone();
     let sighup_handle = tokio::spawn(async move {
         let mut sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         {
@@ -1016,8 +1189,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                                 sub.id = old.id;
                             }
                         }
-                        let known: std::collections::HashSet<uuid::Uuid> =
-                            new_config.subscriptions.iter().map(|s| s.id).collect();
+                        let known: std::collections::HashSet<uuid::Uuid> = new_config
+                            .subscriptions
+                            .iter()
+                            .filter(|sub| sub.enabled)
+                            .map(|sub| sub.id)
+                            .collect();
                         let carried: Vec<_> = current
                             .nodes
                             .iter()
@@ -1038,12 +1215,42 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                             .cloned()
                             .collect()
                     };
+                    if new_config.global.store_subscribe
+                        && let Some(store) = reload_subscription_store.as_ref()
+                    {
+                        for sub in &refresh_subs {
+                            if new_config
+                                .nodes
+                                .iter()
+                                .any(|node| node.subscription_id == Some(sub.id))
+                            {
+                                continue;
+                            }
+                            match store.load_nodes(sub).await {
+                                Ok(Some(nodes)) => {
+                                    info!(
+                                        subscription = %sub.name,
+                                        nodes = nodes.len(),
+                                        "Restored subscription during reload"
+                                    );
+                                    new_config.nodes.extend(nodes);
+                                }
+                                Ok(None) => {}
+                                Err(error) => warn!(
+                                    subscription = %sub.name,
+                                    %error,
+                                    "Failed to restore subscription during reload"
+                                ),
+                            }
+                        }
+                    }
                     // Resolve group filters into concrete node IDs, same as
                     // startup — otherwise filter-based groups keep stale
                     // (or empty) member lists in the rebuilt GroupManager.
                     honk_config::parser::resolve_group_filters(
                         &mut new_config.groups,
                         &new_config.nodes,
+                        &new_config.subscriptions,
                     );
                     if let Err(e) = reload_tx
                         .send(control::ControlCommand::ReloadConfig {
@@ -1062,6 +1269,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     // snapshot for up to `update_interval`.
                     if !refresh_subs.is_empty() {
                         let tx = reload_tx.clone();
+                        let store = reload_subscription_store.clone();
                         tokio::spawn(async move {
                             let manager = match crate::subscription::SubscriptionManager::new() {
                                 Ok(m) => m,
@@ -1071,7 +1279,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                                 }
                             };
                             for sub in refresh_subs {
-                                match manager.fetch(&sub).await {
+                                match manager.fetch_and_store(&sub, store.as_ref()).await {
                                     Ok(nodes) => {
                                         let _ = tx
                                             .send(control::ControlCommand::MergeSubscription {
@@ -1123,7 +1331,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     });
 
     info!("honk-core is running. Press Ctrl+C to stop.");
-    control_plane.run().await?;
+    let control_result = control_plane.run().await;
 
     // Signal systemd that we're stopping (Type=notify)
     #[cfg(target_os = "linux")]
@@ -1136,7 +1344,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     info!("honk-core stopped");
 
-    Ok(())
+    control_result
 }
 
 #[cfg(feature = "ebpf")]
@@ -1184,9 +1392,7 @@ fn create_dae0_veth() -> anyhow::Result<Dae0Guard> {
     // FD-held namespace dies with its owner process) and any leftover dae0.
     // The singleton lock guarantees no live sibling owns these names.
     if is_mountpoint("/run/netns/daens") {
-        let target = std::ffi::CString::new(DAENS_NS_PATH).unwrap();
-        // SAFETY: plain umount2 of a stale bind-mount.
-        unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        let _ = nix::mount::umount2(DAENS_NS_PATH, nix::mount::MntFlags::MNT_DETACH);
     }
     if let Ok(idx) = netlink::ifindex_of("dae0")
         && let Ok(mut nl) = netlink::NlSock::new()
@@ -1205,7 +1411,6 @@ fn create_dae0_veth() -> anyhow::Result<Dae0Guard> {
     let dae0_idx = netlink::ifindex_of("dae0")?;
     let peer_idx = netlink::ifindex_of("dae0peer")?;
 
-    // Bring up dae0. dae0peer stays down until after BPF attach.
     // These are datapath-critical: a "successful" startup without them is
     // worse than a loud failure.
     nl.set_link_up(dae0_idx, true)
@@ -1409,6 +1614,12 @@ pub(crate) static DAENS_READY: std::sync::atomic::AtomicBool =
 /// never a same-named mount belonging to another tool.
 #[cfg(feature = "ebpf")]
 static COMPAT_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether THIS instance created the regular file used as the compat
+/// bind-mount target. If `/run/netns` belongs to iproute2, unmounting the
+/// child does not remove that file, so cleanup must remove its own target.
+#[cfg(feature = "ebpf")]
+static COMPAT_FILE_CREATED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The engine-owned daens namespace FD, created by
 /// [`create_daens_namespace`] at startup. An open namespace FD pins the
@@ -1423,12 +1634,12 @@ static DAENS_FD: std::sync::OnceLock<std::os::unix::io::OwnedFd> = std::sync::On
 static PARENT_TMPFS_MOUNTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Create the daens network namespace without iproute2: a throwaway
-/// thread `unshare(CLONE_NEWNET)`s, hands its `/proc/self/ns/net` FD back
-/// (the FD pins the namespace after the thread exits), and the FD is
-/// stored process-wide. For external tooling compatibility the namespace
-/// is also bind-mounted to [`DAENS_NS_PATH`] (best-effort — the engine
-/// works fine without the mount).
+/// Create the daens network namespace without iproute2: a throwaway thread
+/// `unshare(CLONE_NEWNET)`s, hands its `/proc/thread-self/ns/net` FD back
+/// (the FD pins the namespace after the thread exits), and the FD is stored
+/// process-wide. For external tooling compatibility the namespace is also
+/// bind-mounted to [`DAENS_NS_PATH`] (best-effort — the engine works fine
+/// without the mount).
 #[cfg(feature = "ebpf")]
 fn create_daens_namespace() -> anyhow::Result<&'static std::os::unix::io::OwnedFd> {
     use std::os::unix::io::OwnedFd;
@@ -1438,18 +1649,13 @@ fn create_daens_namespace() -> anyhow::Result<&'static std::os::unix::io::OwnedF
     }
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        // SAFETY: unshare the network namespace of this throwaway thread.
-        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
-            let _ = tx.send(Err(std::io::Error::last_os_error()));
+        if let Err(error) = nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET) {
+            let _ = tx.send(Err(std::io::Error::from(error)));
             return;
         }
-        // /proc/self/ns/net always shows the MAIN thread's namespace — the
-        // new namespace lives at the per-TASK path after unshare. (Opening
-        // /proc/self/ns/net here once returned the host ns and attached the
-        // sk_lookup hijack program host-wide — do not regress this.)
-        // SAFETY: plain syscall to learn this thread's kernel tid.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        let task_ns = format!("/proc/self/task/{tid}/ns/net");
+        // /proc/self/ns/net always shows the main thread's namespace. This
+        // thread-local path is the namespace created by unshare above.
+        let task_ns = "/proc/thread-self/ns/net";
         // Best-effort compat mount: /var/run/netns/daens (iproute2 shape).
         // The target must be a FILE — namespace handles are files, and a
         // file bind-mount onto a directory fails with ENOTDIR. The parent
@@ -1457,10 +1663,6 @@ fn create_daens_namespace() -> anyhow::Result<&'static std::os::unix::io::OwnedF
         // crucially NOT via a self-MS_BIND, which would stack-duplicate
         // every nsfs mount beneath it (lab ns pins included) on every
         // engine restart.
-        let dir = std::ffi::CString::new("/var/run/netns").unwrap();
-        let target = std::ffi::CString::new(DAENS_NS_PATH).unwrap();
-        let src = std::ffi::CString::new(task_ns.clone()).unwrap();
-        let tmpfs = std::ffi::CString::new("tmpfs").unwrap();
         let _ = std::fs::create_dir_all("/var/run/netns");
         // /proc/mounts lists the real path (/var/run is a symlink to
         // /run) — check the canonical path or every engine start
@@ -1469,48 +1671,53 @@ fn create_daens_namespace() -> anyhow::Result<&'static std::os::unix::io::OwnedF
         // be mounted BEFORE the target file is created, or the mount
         // hides it and the bind below fails on a first clean deploy.
         if !is_mountpoint("/run/netns") {
-            // SAFETY: plain mount; the target dir was just ensured.
-            let rc = unsafe {
-                libc::mount(
-                    tmpfs.as_ptr(),
-                    dir.as_ptr(),
-                    tmpfs.as_ptr(),
-                    0,
-                    std::ptr::null(),
-                )
-            };
-            if rc == 0 {
-                PARENT_TMPFS_MOUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                warn!(
-                    "tmpfs mount on /run/netns failed: {}",
-                    std::io::Error::last_os_error()
-                );
+            match nix::mount::mount(
+                Some("tmpfs"),
+                "/var/run/netns",
+                Some("tmpfs"),
+                nix::mount::MsFlags::empty(),
+                None::<&str>,
+            ) {
+                Ok(()) => {
+                    PARENT_TMPFS_MOUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(error) => warn!("tmpfs mount on /run/netns failed: {error}"),
             }
         }
-        let _ = std::fs::File::create(DAENS_NS_PATH);
-        // The bind result is reported, never silently ignored — a failed
-        // compat mount leaves debug tooling unable to find daens.
-        let rc = unsafe {
-            libc::mount(
-                src.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            )
+        let compat_target_ready = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(DAENS_NS_PATH)
+        {
+            Ok(_) => {
+                COMPAT_FILE_CREATED.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => true,
+            Err(error) => {
+                warn!("create compat daens target failed: {error}");
+                false
+            }
         };
-        if rc != 0 {
-            warn!(
-                "compat bind-mount of daens failed (debug tooling degraded): {}",
-                std::io::Error::last_os_error()
-            );
-        } else {
-            COMPAT_MOUNTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        if compat_target_ready {
+            // The bind result is reported, never silently ignored — a failed
+            // compat mount leaves debug tooling unable to find daens.
+            match nix::mount::mount(
+                Some(task_ns),
+                DAENS_NS_PATH,
+                None::<&str>,
+                nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            ) {
+                Ok(()) => COMPAT_MOUNTED.store(true, std::sync::atomic::Ordering::Relaxed),
+                Err(error) => {
+                    warn!("compat bind-mount of daens failed (debug tooling degraded): {error}");
+                }
+            }
         }
-        let result = std::fs::File::open(&task_ns).map(OwnedFd::from);
+        let result = std::fs::File::open(task_ns).map(OwnedFd::from);
         if result.is_ok() {
-            let link = std::fs::read_link(&task_ns)
+            let link = std::fs::read_link(task_ns)
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|e| format!("<readlink failed: {e}>"));
             info!("daens FD source: {} -> {}", task_ns, link);
@@ -1555,8 +1762,6 @@ pub(crate) fn with_daens_netns<R>(
     op: &str,
     f: impl FnOnce() -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
-    use std::os::unix::io::AsRawFd;
-
     static DAENS_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Restores the saved network namespace on drop, so the original
@@ -1569,12 +1774,11 @@ pub(crate) fn with_daens_netns<R>(
     }
     impl Drop for RestoreNs<'_> {
         fn drop(&mut self) {
-            let ret = unsafe { libc::setns(self.fd.as_raw_fd(), libc::CLONE_NEWNET) };
-            if ret != 0 {
+            if let Err(error) = nix::sched::setns(&self.fd, nix::sched::CloneFlags::CLONE_NEWNET) {
                 tracing::error!(
                     "failed to restore original netns after '{}': {} — aborting",
                     self.op,
-                    std::io::Error::last_os_error()
+                    error
                 );
                 std::process::abort();
             }
@@ -1593,20 +1797,20 @@ pub(crate) fn with_daens_netns<R>(
         .map_err(|e| anyhow::anyhow!("{}: open /proc/thread-self/ns/net: {}", op, e))?;
 
     // The FD-owned namespace is the primary handle; the compat bind-mount
-    // path is the fallback (tests, mock mode, non-ebpf builds). The File
-    // must outlive the setns call — a temporary's raw fd dangles.
+    // path is the fallback for tests, mock mode, and non-ebpf builds.
     #[cfg(feature = "ebpf")]
-    let daens_raw = daens_fd()
-        .map(|fd| fd.as_raw_fd())
-        .map_err(|e| anyhow::anyhow!("{}: daens namespace unavailable: {:#}", op, e))?;
+    {
+        let daens = daens_fd()
+            .map_err(|error| anyhow::anyhow!("{op}: daens namespace unavailable: {error:#}"))?;
+        nix::sched::setns(daens, nix::sched::CloneFlags::CLONE_NEWNET)
+            .map_err(|error| anyhow::anyhow!("{op}: setns(daens): {error}"))?;
+    }
     #[cfg(not(feature = "ebpf"))]
-    let daens_file = std::fs::File::open(DAENS_NS_PATH)
-        .map_err(|e| anyhow::anyhow!("{}: open {}: {}", op, DAENS_NS_PATH, e))?;
-    #[cfg(not(feature = "ebpf"))]
-    let daens_raw = daens_file.as_raw_fd();
-
-    if unsafe { libc::setns(daens_raw, libc::CLONE_NEWNET) } != 0 {
-        anyhow::bail!("{}: setns(daens): {}", op, std::io::Error::last_os_error());
+    {
+        let daens = std::fs::File::open(DAENS_NS_PATH)
+            .map_err(|error| anyhow::anyhow!("{op}: open {DAENS_NS_PATH}: {error}"))?;
+        nix::sched::setns(&daens, nix::sched::CloneFlags::CLONE_NEWNET)
+            .map_err(|error| anyhow::anyhow!("{op}: setns(daens): {error}"))?;
     }
     let _restore_guard = RestoreNs { fd: orig_ns, op };
     f()
@@ -1617,15 +1821,17 @@ fn cleanup_dae0_interface(recorded_ifindex: Option<u32>) {
     // Unmount the compat bind-mount only when THIS instance mounted it —
     // a same-named mount from another tool is never ours to tear down.
     if COMPAT_MOUNTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        let target = std::ffi::CString::new(DAENS_NS_PATH).unwrap();
-        // SAFETY: plain umount2; errors (already unmounted) are ignored.
-        unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+        let _ = nix::mount::umount2(DAENS_NS_PATH, nix::mount::MntFlags::MNT_DETACH);
+    }
+    if COMPAT_FILE_CREATED.swap(false, std::sync::atomic::Ordering::Relaxed)
+        && let Err(error) = std::fs::remove_file(DAENS_NS_PATH)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("remove compat daens target failed: {error}");
     }
     // Same ownership rule for the parent tmpfs (child must go first).
     if PARENT_TMPFS_MOUNTED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        let parent = std::ffi::CString::new("/run/netns").unwrap();
-        // SAFETY: plain umount2; errors (busy) are ignored.
-        unsafe { libc::umount2(parent.as_ptr(), libc::MNT_DETACH) };
+        let _ = nix::mount::umount2("/run/netns", nix::mount::MntFlags::MNT_DETACH);
     }
     DAENS_READY.store(false, std::sync::atomic::Ordering::Release);
     // The FD-owned namespace dies with the process (dae0peer goes with it).
@@ -1661,16 +1867,16 @@ fn cleanup_dae0_interface(recorded_ifindex: Option<u32>) {
 /// Link-local addresses (169.254.0.0/16) are used instead of a private
 /// subnet so that the kernel treats daens-originated traffic as local — no
 /// iptables MASQUERADE or TCP MSS clamping is needed.
-#[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+#[cfg(any(feature = "ebpf", test))]
 pub(crate) const DAENS_HOST_IP: &str = "169.254.0.1";
-#[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+#[cfg(any(feature = "ebpf", test))]
 pub(crate) const DAENS_PEER_IP: &str = "169.254.0.11";
 /// IPv6 ULA addresses of the dae0/dae0peer veth pair (fd00:686f:6e6b::/64).
 /// The middle hextets are ASCII "honk" (`68 6f 6e 6b`) so the mnemonic
 /// stays readable while remaining a valid IPv6 ULA prefix.
-#[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+#[cfg(any(feature = "ebpf", test))]
 pub(crate) const DAENS_HOST_IPV6: &str = "fd00:686f:6e6b::1";
-#[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+#[cfg(any(feature = "ebpf", test))]
 pub(crate) const DAENS_PEER_IPV6: &str = "fd00:686f:6e6b::2";
 
 /// First 64 bits of `DAENS_HOST_IPV6`/`DAENS_PEER_IPV6` — the
@@ -1708,4 +1914,57 @@ fn is_mountpoint(path: &str) -> bool {
     std::fs::read_to_string("/proc/mounts")
         .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(path)))
         .unwrap_or(false)
+}
+#[cfg(test)]
+mod startup_lifecycle_tests {
+    use super::{
+        ClashCommand, Cli, publish_instance_pid, running_instance_pid, validate_udp_nfqueue_runtime,
+    };
+    use clap::Parser;
+
+    #[test]
+    fn udp_nfqueue_rejects_mock_backend() {
+        assert!(validate_udp_nfqueue_runtime(true, true).is_err());
+        assert!(validate_udp_nfqueue_runtime(false, true).is_ok());
+    }
+
+    #[cfg(not(feature = "ebpf"))]
+    #[test]
+    fn udp_nfqueue_rejects_build_without_ebpf() {
+        assert!(validate_udp_nfqueue_runtime(true, false).is_err());
+    }
+
+    #[test]
+    fn config_reserved_mark_mask_matches_datapath_abi() {
+        assert_eq!(
+            honk_config::routing::DATAPATH_RESERVED_MARK_MASK,
+            honk_ebpf_common::SKB_MARK_RESERVED_MASK,
+        );
+    }
+
+    #[test]
+    fn reload_command_targets_only_a_locked_instance() {
+        let cli = Cli::try_parse_from(["honk-core", "reload"]).expect("parse reload command");
+        assert!(matches!(cli.command, Some(ClashCommand::Reload)));
+
+        let directory = tempfile::tempdir().expect("create temporary directory");
+        let path = directory.path().join("honk-core.lock");
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open instance lock");
+        let mut lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .expect("acquire instance lock");
+        publish_instance_pid(&mut lock).expect("publish instance PID");
+
+        assert_eq!(
+            running_instance_pid(&path).expect("read locked instance PID"),
+            std::process::id() as libc::pid_t
+        );
+        drop(lock);
+        assert!(running_instance_pid(&path).is_err());
+    }
 }

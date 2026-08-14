@@ -35,7 +35,7 @@ impl Node {
         // vmess:// carries a base64-encoded payload in place of a
         // URL-shaped authority, so it is decoded before the generic path.
         if let Some(payload) = first.strip_prefix("vmess://") {
-            return parse_vmess_link(first, payload);
+            return parse_vmess_link(payload);
         }
 
         // SIP002 also allows the whole authority to be base64-encoded
@@ -61,7 +61,7 @@ impl Node {
         };
 
         let url = url::Url::parse(first)
-            .map_err(|e| ConfigError::Parse(format!("invalid share link '{}': {}", first, e)))?;
+            .map_err(|_| ConfigError::Parse("invalid share link syntax".into()))?;
         let scheme = url.scheme();
 
         let protocol = match scheme {
@@ -79,7 +79,7 @@ impl Node {
 
         let host = url
             .host_str()
-            .ok_or_else(|| ConfigError::Parse(format!("missing host in share link '{}'", first)))?
+            .ok_or_else(|| ConfigError::Parse("missing host in share link".into()))?
             .to_string();
         let port = url.port().unwrap_or(443);
 
@@ -105,12 +105,14 @@ impl Node {
                 node.password = Some(percent_decode_str(pw));
             }
 
-            // Trojan and AnyTLS put the authentication secret in the
-            // URI userinfo field, not the password field.  Copy it to
-            // `password` so the protocol handler can build the correct request
-            // header.
-            if matches!(protocol, NodeProtocol::Trojan | NodeProtocol::AnyTLS)
-                && node.password.is_none()
+            // Trojan, AnyTLS and VLess put the authentication secret (UUID
+            // for VLess) in the URI userinfo field, not the password field.
+            // Copy it to `password` so the protocol handler can build the
+            // correct request header.
+            if matches!(
+                protocol,
+                NodeProtocol::Trojan | NodeProtocol::AnyTLS | NodeProtocol::VLess
+            ) && node.password.is_none()
                 && !url.username().is_empty()
             {
                 node.password = Some(percent_decode_str(url.username()));
@@ -126,17 +128,46 @@ impl Node {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("{}-{}", scheme, host));
 
+        let mut query = HashMap::new();
+        let mut mode_seen = false;
+        for (key, value) in url.query_pairs() {
+            let key = key.into_owned();
+            if protocol == NodeProtocol::VLess
+                && matches!(key.as_str(), "vless_mode" | "packetEncoding")
+            {
+                if mode_seen {
+                    return Err(ConfigError::Parse(
+                        "duplicate VLESS share-link mode representation".into(),
+                    ));
+                }
+                mode_seen = true;
+            }
+            query.insert(key, value.into_owned());
+        }
+        if protocol != NodeProtocol::VLess
+            && (query.contains_key("vless_mode") || query.contains_key("packetEncoding"))
+        {
+            return Err(ConfigError::Parse(
+                "vless_mode/packetEncoding are valid only for VLESS share links".into(),
+            ));
+        }
+
         match protocol {
-            NodeProtocol::Trojan | NodeProtocol::VLess | NodeProtocol::AnyTLS => {
+            NodeProtocol::Trojan | NodeProtocol::AnyTLS => {
                 node.tls = true;
+            }
+            // An explicit `security` overrides the historical vless default
+            // of TLS-on; a missing parameter keeps it so existing links
+            // parse unchanged.
+            NodeProtocol::VLess | NodeProtocol::VMess => {
+                node.tls = match query.get("security").map(String::as_str) {
+                    Some("none") => false,
+                    Some(_) => true,
+                    None => protocol == NodeProtocol::VLess,
+                };
             }
             _ => {}
         }
-
-        let query: HashMap<String, String> = url
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
 
         // Transport selection comes first so that transport-specific
         // parameters (ws path/host, grpc service name) can be interpreted.
@@ -147,10 +178,10 @@ impl Node {
             node.sni = Some(v.clone());
         }
 
-        // Trojan transport options.  `alpn` is accepted for
+        // Trojan and VLess transport options.  `alpn` is accepted for
         // compatibility but intentionally not stored.
         let mut host_consumed = false;
-        if protocol == NodeProtocol::Trojan {
+        if matches!(protocol, NodeProtocol::Trojan | NodeProtocol::VLess) {
             match node.transport.as_str() {
                 "ws" => {
                     if let Some(v) = query.get("host") {
@@ -281,14 +312,10 @@ impl Node {
             protocol,
             NodeProtocol::Hysteria2 | NodeProtocol::Tuic | NodeProtocol::Juicity
         ) && let Some(v) = query.get("mtu")
+            && let Ok(mtu) = v.parse::<u16>()
+            && (1200..=65527).contains(&mtu)
         {
-            // Out-of-range values are dropped at parse time (clamped
-            // downstream as well).
-            if let Ok(mtu) = v.parse::<u16>()
-                && (1200..=65527).contains(&mtu)
-            {
-                node.quic_mtu = Some(mtu);
-            }
+            node.quic_mtu = Some(mtu);
         }
 
         if protocol == NodeProtocol::Tuic {
@@ -330,6 +357,73 @@ impl Node {
             }
         }
 
+        if matches!(protocol, NodeProtocol::VLess | NodeProtocol::VMess) {
+            if protocol == NodeProtocol::VLess
+                && let Some(parameter) = [
+                    "mux",
+                    "smux",
+                    "multiplex",
+                    "udp-over-tcp",
+                    "udp_over_tcp",
+                    "packet-encoding",
+                    "packet_encoding",
+                    "packet-addr",
+                    "packet_addr",
+                    "xudp",
+                    "only-tcp",
+                    "only_tcp",
+                    "brutal",
+                    "brutal-opts",
+                    "brutal_opts",
+                    "max-connections",
+                    "max_connections",
+                    "min-streams",
+                    "min_streams",
+                    "max-streams",
+                    "max_streams",
+                ]
+                .into_iter()
+                .find(|parameter| query.contains_key(*parameter))
+            {
+                return Err(ConfigError::Parse(format!(
+                    "unsupported VLESS share-link parameter '{parameter}'; use vless_mode"
+                )));
+            }
+            if protocol == NodeProtocol::VLess {
+                if let Some(mode) = query.get("vless_mode") {
+                    node.vless_mode = mode.parse()?;
+                } else if let Some(encoding) = query.get("packetEncoding") {
+                    if encoding != "xudp" {
+                        return Err(ConfigError::Parse(
+                            "unsupported VLESS packetEncoding (expected xudp)".into(),
+                        ));
+                    }
+                    node.vless_mode = crate::node::WireMode::Xudp;
+                }
+            }
+            // `security=reality` carries the REALITY handshake parameters.
+            if query.get("security").is_some_and(|v| v == "reality") {
+                node.tls = true;
+                node.reality_public_key = query.get("pbk").cloned();
+                node.reality_short_id = query.get("sid").cloned();
+                // `spx` defaults to `/` in the share-link convention.
+                node.reality_spider_x = Some(
+                    query
+                        .get("spx")
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| "/".to_string()),
+                );
+            }
+            if let Some(v) = query.get("flow") {
+                node.flow = Some(v.clone());
+            }
+            if let Some(v) = query.get("encryption").filter(|v| !v.trim().is_empty()) {
+                node.encryption = Some(v.clone());
+            }
+        }
+
+        node.validate_vless_mode()?;
         node.id = node.derive_id();
         Ok(node)
     }
@@ -406,22 +500,14 @@ fn hy2_port_hopping_base_port(spec: &str) -> Option<u16> {
 }
 
 /// Parse a `vmess://` share link: base64 of a JSON object (v2rayN schema).
-fn parse_vmess_link(link: &str, payload: &str) -> Result<Node, ConfigError> {
-    let raw = base64_decode_flexible(payload).ok_or_else(|| {
-        ConfigError::Parse(format!(
-            "invalid vmess link '{}': base64 decode failed",
-            link
-        ))
-    })?;
-    let text = String::from_utf8(raw).map_err(|_| {
-        ConfigError::Parse(format!(
-            "invalid vmess link '{}': payload is not UTF-8",
-            link
-        ))
-    })?;
+fn parse_vmess_link(payload: &str) -> Result<Node, ConfigError> {
+    let raw = base64_decode_flexible(payload)
+        .ok_or_else(|| ConfigError::Parse("invalid vmess link: base64 decode failed".into()))?;
+    let text = String::from_utf8(raw)
+        .map_err(|_| ConfigError::Parse("invalid vmess link: payload is not UTF-8".into()))?;
     let json: VmessLinkJson = serde_json::from_str(&text)
-        .map_err(|e| ConfigError::Parse(format!("invalid vmess link '{}': {}", link, e)))?;
-    json.into_node(link)
+        .map_err(|_| ConfigError::Parse("invalid vmess link JSON".into()))?;
+    json.into_node()
 }
 
 /// Field set of a base64-JSON `vmess://` share link (v2rayN schema).
@@ -463,22 +549,16 @@ struct VmessLinkJson {
 }
 
 impl VmessLinkJson {
-    fn into_node(self, link: &str) -> Result<Node, ConfigError> {
+    fn into_node(self) -> Result<Node, ConfigError> {
         let host = self.add.filter(|h| !h.is_empty()).ok_or_else(|| {
-            ConfigError::Parse(format!(
-                "invalid vmess link '{}': missing server address",
-                link
-            ))
+            ConfigError::Parse("invalid vmess link: missing server address".into())
         })?;
-        let port = json_port(self.port).ok_or_else(|| {
-            ConfigError::Parse(format!(
-                "invalid vmess link '{}': missing or bad port",
-                link
-            ))
-        })?;
-        let id = self.id.filter(|s| !s.is_empty()).ok_or_else(|| {
-            ConfigError::Parse(format!("invalid vmess link '{}': missing user id", link))
-        })?;
+        let port = json_port(self.port)
+            .ok_or_else(|| ConfigError::Parse("invalid vmess link: missing or bad port".into()))?;
+        let id = self
+            .id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ConfigError::Parse("invalid vmess link: missing user id".into()))?;
 
         let transport = self.net.unwrap_or_default();
 

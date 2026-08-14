@@ -67,25 +67,8 @@ fn direct_target() -> SocketAddr {
         .unwrap_or_else(|| crate::alive::DEFAULT_DIRECT_CHECK_ADDR.parse().unwrap())
 }
 
-/// Maximum concurrent node measurements inside [`urltest_group`]
-/// (matches sing-box's health check concurrency).
 pub const URLTEST_MAX_CONCURRENT: usize = 10;
 
-/// Measure the round-trip latency to `url` through the node's runtime via
-/// `handler`. Session-owning protocols multiplex the probe onto their
-/// generation-warm session, so the measurement matches the real data path.
-///
-/// Dials the URL's host on port 443 (https) or 80 (http) through the proxy
-/// handler. For https URLs the stream is then wrapped in a real TLS
-/// handshake (server_name = host, standard webpki verification) and the
-/// probe issues a HEAD request over HTTP/1.1 or HTTP/2, whichever ALPN
-/// negotiated; the measurement runs from dial start until the response
-/// headers are fully received. A TLS handshake failure counts as a
-/// measurement failure.
-///
-/// An empty `url` — or one starting with `http://` — falls back to
-/// [`DEFAULT_URLTEST_URL`]. A zero `timeout` falls back to
-/// [`DEFAULT_URLTEST_TIMEOUT`].
 pub async fn urltest_node(
     runtime: &Arc<crate::runtime::NodeRuntime>,
     handler: &dyn TcpOutbound,
@@ -99,12 +82,7 @@ pub async fn urltest_node(
     } else {
         timeout
     };
-    // direct: the check URL is chosen for proxied egress and is commonly
-    // unreachable over a direct connection (e.g. google-analytics from CN),
-    // so measure a raw connect against the bootstrap resolver instead —
-    // the same target the periodic direct probe uses. A failed exchange
-    // here previously also cleared direct's latency history (sing-box
-    // delete-on-failure), leaving dashboards with no direct delay at all.
+
     if node.protocol == honk_config::types::NodeProtocol::Direct {
         let target = direct_target();
         let start = Instant::now();
@@ -139,7 +117,72 @@ pub async fn urltest_node(
         }
     };
 
-    measure_head_exchange(runtime, handler, &host, is_https, addr, timeout).await
+    measure_head_exchange(
+        runtime,
+        handler,
+        &host,
+        Some(&host),
+        is_https,
+        addr,
+        timeout,
+    )
+    .await
+}
+/// Reuse an already-warm generation runtime; otherwise create a throwaway
+/// runtime whose guard closes any session or client established for probing.
+pub fn probe_runtime(
+    generation: &crate::runtime::OutboundRuntimeRegistry,
+    node: &Node,
+) -> (
+    Arc<crate::runtime::NodeRuntime>,
+    Option<crate::runtime::EphemeralRuntimeGuard>,
+) {
+    match generation
+        .get(&node.id)
+        .filter(|runtime| runtime.is_warm_or_stateless())
+    {
+        Some(runtime) => (runtime, None),
+        None => {
+            let guard = crate::runtime::NodeRuntime::ephemeral_guarded(node);
+            (guard.runtime(), Some(guard))
+        }
+    }
+}
+
+/// Reuse an already-warm generation runtime. Cold reusable transports warm a
+/// throwaway runtime before measurement so a group scan retains no new state.
+pub async fn urltest_node_in_generation(
+    generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
+    node: &Node,
+    handler: &dyn TcpOutbound,
+    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    url: &str,
+    timeout: Duration,
+) -> anyhow::Result<Duration> {
+    let timeout = if timeout.is_zero() {
+        DEFAULT_URLTEST_TIMEOUT
+    } else {
+        timeout
+    };
+    let (runtime, guard) = probe_runtime(generation, node);
+    let result = async {
+        if !runtime.is_warm_or_stateless() {
+            warmable
+                .ok_or_else(|| anyhow!("no warm handler for node '{}'", node.name))?
+                .warm(
+                    Arc::clone(&runtime),
+                    timeout,
+                    crate::proxy::WarmRequirement::Session,
+                )
+                .await?;
+        }
+        urltest_node(&runtime, handler, url, timeout).await
+    }
+    .await;
+    if let Some(guard) = guard {
+        guard.close().await;
+    }
+    result
 }
 
 /// [`urltest_node`] with a caller-chosen destination address (e.g. an
@@ -153,7 +196,7 @@ pub async fn urltest_node_addr(
 ) -> anyhow::Result<Duration> {
     let url = normalize_url(url);
     let (host, _, is_https) = parse_url_host_port(url)?;
-    measure_head_exchange(runtime, handler, &host, is_https, addr, timeout).await
+    measure_head_exchange(runtime, handler, &host, None, is_https, addr, timeout).await
 }
 
 /// Dial `addr` through the node and time the full exchange up to the first
@@ -162,17 +205,21 @@ async fn measure_head_exchange(
     runtime: &Arc<crate::runtime::NodeRuntime>,
     handler: &dyn TcpOutbound,
     host: &str,
+    target_domain: Option<&str>,
     is_https: bool,
     addr: SocketAddr,
     timeout: Duration,
 ) -> anyhow::Result<Duration> {
     let node = runtime.node.as_ref();
     let fut = async {
-        let start = Instant::now();
+        let mut start = Instant::now();
         let proxy = handler
-            .dial_runtime(Arc::clone(runtime), addr, Some(host), timeout)
+            .dial_runtime(Arc::clone(runtime), addr, target_domain, timeout)
             .await?;
         tracing::debug!(node = %node.name, %addr, "urltest: dial established");
+        if matches!(node.protocol, honk_config::types::NodeProtocol::Hysteria2) {
+            start = Instant::now();
+        }
         let stream = proxy.stream;
 
         if is_https {
@@ -302,13 +349,7 @@ pub async fn urltest_group(
 
     for node in members {
         let node = node.clone();
-        let (runtime, guard) = match generation.get(&node.id) {
-            Some(runtime) => (runtime, None),
-            None => {
-                let guard = crate::runtime::NodeRuntime::ephemeral_guarded(&node);
-                (guard.runtime(), Some(guard))
-            }
-        };
+        let generation = Arc::clone(generation);
         let registry = registry.clone();
         let alive_set = alive_set.clone();
         let url = url.clone();
@@ -316,12 +357,19 @@ pub async fn urltest_group(
         join_set.spawn(async move {
             let _permit = permit.acquire_owned().await;
             let result = match registry.find(node.protocol) {
-                Some(entry) => urltest_node(&runtime, entry.tcp.as_ref(), &url, timeout).await,
+                Some(entry) => {
+                    urltest_node_in_generation(
+                        &generation,
+                        &node,
+                        entry.tcp.as_ref(),
+                        entry.warmable.as_deref(),
+                        &url,
+                        timeout,
+                    )
+                    .await
+                }
                 None => Err(anyhow!("no handler for protocol {:?}", node.protocol)),
             };
-            if let Some(guard) = guard {
-                guard.close().await;
-            }
             match &result {
                 Ok(latency) => {
                     alive_set.record_probe_latency(
@@ -354,18 +402,17 @@ pub async fn urltest_group(
     results
 }
 
-/// Empty or plain-HTTP URLs fall back to the default HTTPS liveness URL.
+/// Empty URLs fall back to the default HTTPS liveness URL; an explicit
+/// URL (http or https) is always honored as given.
 fn normalize_url(url: &str) -> &str {
     let url = url.trim();
-    if url.is_empty() || url.starts_with("http://") {
+    if url.is_empty() {
         DEFAULT_URLTEST_URL
     } else {
         url
     }
 }
 
-/// Split a URL into (host, port, is_https): scheme default 443/80,
-/// explicit `:port` suffix wins. A schemeless URL is treated as https.
 fn parse_url_host_port(url: &str) -> anyhow::Result<(String, u16, bool)> {
     let (default_port, rest, is_https) = if let Some(r) = url.strip_prefix("https://") {
         (443u16, r, true)
@@ -389,8 +436,6 @@ fn parse_url_host_port(url: &str) -> anyhow::Result<(String, u16, bool)> {
     Ok((authority.to_string(), default_port, is_https))
 }
 
-/// Validate the HTTP response status line; 200–499 count as reachable
-/// (same convention as the periodic HTTP health check).
 fn validate_status(buf: &[u8]) -> anyhow::Result<()> {
     let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
     let status_line = String::from_utf8_lossy(&buf[..line_end]);
@@ -422,10 +467,18 @@ mod resolver_hook_tests {
         set_urltest_resolver(std::sync::Arc::new(move |host, port| {
             let called2 = called2.clone();
             Box::pin(async move {
-                called2.store(true, std::sync::atomic::Ordering::Relaxed);
-                assert_eq!(host, "example.invalid");
-                assert_eq!(port, 443);
-                vec!["127.0.0.1:443".parse().unwrap()]
+                // Other urltest tests run concurrently against this global
+                // hook — answer only our host, pass foreigners through to
+                // the system resolver instead of breaking their dials.
+                if host == "example.invalid" && port == 443 {
+                    called2.store(true, std::sync::atomic::Ordering::Relaxed);
+                    vec!["127.0.0.1:443".parse().unwrap()]
+                } else {
+                    tokio::net::lookup_host(format!("{host}:{port}"))
+                        .await
+                        .map(|addrs| addrs.collect())
+                        .unwrap_or_default()
+                }
             })
         }));
         let node = Node::default();
@@ -476,6 +529,29 @@ mod tests {
         }
     }
 
+    struct DelayedDialHandler {
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl TcpOutbound for DelayedDialHandler {
+        async fn dial(
+            &self,
+            _node: &Node,
+            target: SocketAddr,
+            target_domain: Option<&str>,
+            _connect_timeout: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            tokio::time::sleep(self.delay).await;
+            let stream = tokio::net::TcpStream::connect(target).await?;
+            Ok(ProxyStream {
+                stream: Box::new(stream),
+                target_addr: target,
+                target_domain: target_domain.map(str::to_string),
+            })
+        }
+    }
+
     fn make_node(name: &str) -> Node {
         Node {
             id: uuid::Uuid::new_v4(),
@@ -483,6 +559,290 @@ mod tests {
             protocol: NodeProtocol::Socks5,
             ..Default::default()
         }
+    }
+
+    struct RecordingWarmable {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        fail: bool,
+        ephemeral: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DelayedWarmable {
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::proxy::WarmableOutbound for DelayedWarmable {
+        async fn warm(
+            &self,
+            _runtime: Arc<crate::runtime::NodeRuntime>,
+            _connect_timeout: Duration,
+            requirement: crate::proxy::WarmRequirement,
+        ) -> anyhow::Result<()> {
+            assert_eq!(requirement, crate::proxy::WarmRequirement::Session);
+            tokio::time::sleep(self.delay).await;
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::proxy::WarmableOutbound for RecordingWarmable {
+        async fn warm(
+            &self,
+            runtime: Arc<crate::runtime::NodeRuntime>,
+            _connect_timeout: Duration,
+            requirement: crate::proxy::WarmRequirement,
+        ) -> anyhow::Result<()> {
+            assert_eq!(requirement, crate::proxy::WarmRequirement::Session);
+            self.ephemeral
+                .store(runtime.is_ephemeral(), std::sync::atomic::Ordering::Relaxed);
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail {
+                anyhow::bail!("simulated warm failure");
+            }
+            Ok(())
+        }
+    }
+
+    fn reusable_node(name: &str, protocol: NodeProtocol) -> Node {
+        let mut node = make_node(name);
+        node.protocol = protocol;
+        if protocol == NodeProtocol::VLess {
+            node.vless_mode = honk_config::node::WireMode::H2mux;
+        }
+        node
+    }
+
+    #[test]
+    fn probe_runtime_reuses_only_warm_or_stateless_nodes() {
+        let anytls = reusable_node("anytls", NodeProtocol::AnyTLS);
+        let trojan = reusable_node("trojan", NodeProtocol::Trojan);
+        let absent = reusable_node("absent", NodeProtocol::SS);
+        let generation =
+            crate::runtime::OutboundRuntimeRegistry::build(&[anytls.clone(), trojan.clone()])
+                .unwrap();
+
+        assert!(probe_runtime(&generation, &anytls).1.is_some());
+        assert!(probe_runtime(&generation, &absent).1.is_some());
+        let (runtime, guard) = probe_runtime(&generation, &trojan);
+        assert!(Arc::ptr_eq(&runtime, &generation.get(&trojan.id).unwrap()));
+        assert!(guard.is_none());
+    }
+
+    async fn assert_cold_reusable_transport_warms_before_measurement(node: Node) {
+        let addr = spawn_mock_http_server().await;
+        let generation = Arc::new(
+            crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ephemeral = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let warmable = RecordingWarmable {
+            calls: Arc::clone(&calls),
+            fail: false,
+            ephemeral: Arc::clone(&ephemeral),
+        };
+
+        urltest_node_in_generation(
+            &generation,
+            &node,
+            &MockHandler,
+            Some(&warmable),
+            &format!("http://{addr}/"),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(ephemeral.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn cold_anytls_warms_before_measurement() {
+        assert_cold_reusable_transport_warms_before_measurement(reusable_node(
+            "anytls",
+            NodeProtocol::AnyTLS,
+        ))
+        .await;
+    }
+
+    #[cfg(feature = "rprx")]
+    #[tokio::test]
+    async fn cold_vless_mux_warms_before_measurement() {
+        assert_cold_reusable_transport_warms_before_measurement(reusable_node(
+            "vless",
+            NodeProtocol::VLess,
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cold_quic_protocols_warm_before_measurement() {
+        for (name, protocol) in [
+            ("hysteria2", NodeProtocol::Hysteria2),
+            ("tuic", NodeProtocol::Tuic),
+            ("juicity", NodeProtocol::Juicity),
+        ] {
+            assert_cold_reusable_transport_warms_before_measurement(reusable_node(name, protocol))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_quic_warm_time_is_not_reported() {
+        let addr = spawn_mock_http_server().await;
+        for (name, protocol) in [
+            ("hysteria2", NodeProtocol::Hysteria2),
+            ("tuic", NodeProtocol::Tuic),
+            ("juicity", NodeProtocol::Juicity),
+        ] {
+            let node = reusable_node(name, protocol);
+            let generation = Arc::new(
+                crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+                    .unwrap(),
+            );
+            let elapsed = urltest_node_in_generation(
+                &generation,
+                &node,
+                &MockHandler,
+                Some(&DelayedWarmable {
+                    delay: Duration::from_millis(100),
+                }),
+                &format!("http://{addr}/"),
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+
+            assert!(elapsed < Duration::from_millis(50), "{name}: {elapsed:?}");
+        }
+    }
+
+    #[cfg(feature = "rprx")]
+    #[tokio::test]
+    async fn cold_vless_mux_warm_failure_skips_measurement() {
+        let node = reusable_node("vless", NodeProtocol::VLess);
+        let generation = Arc::new(
+            crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
+        );
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ephemeral = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let warmable = RecordingWarmable {
+            calls: Arc::clone(&calls),
+            fail: true,
+            ephemeral: Arc::clone(&ephemeral),
+        };
+
+        let error = urltest_node_in_generation(
+            &generation,
+            &node,
+            &DelayedDialHandler {
+                delay: Duration::from_secs(10),
+            },
+            Some(&warmable),
+            "http://localhost/",
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("simulated warm failure"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(ephemeral.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    struct RecordingHandler {
+        target_domains: Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+        client_hellos: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TcpOutbound for RecordingHandler {
+        async fn dial(
+            &self,
+            _node: &Node,
+            target: SocketAddr,
+            target_domain: Option<&str>,
+            _connect_timeout: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            self.target_domains
+                .lock()
+                .push(target_domain.map(str::to_string));
+            let (client, mut server) = tokio::io::duplex(16 * 1024);
+            let client_hellos = self.client_hellos.clone();
+            tokio::spawn(async move {
+                let mut bytes = vec![0_u8; 16 * 1024];
+                let size = server.read(&mut bytes).await.unwrap_or(0);
+                bytes.truncate(size);
+                let _ = client_hellos.send(bytes);
+            });
+            Ok(ProxyStream {
+                stream: Box::new(client),
+                target_addr: target,
+                target_domain: target_domain.map(str::to_string),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn urltest_distinguishes_domain_and_address_targets() {
+        let target_domains = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (client_hellos, mut recorded_hellos) = tokio::sync::mpsc::unbounded_channel();
+        let handler = RecordingHandler {
+            target_domains: Arc::clone(&target_domains),
+            client_hellos,
+        };
+        let node = make_node("recording");
+        let runtime = crate::runtime::NodeRuntime::ephemeral(&node);
+        let url = "https://localhost/";
+
+        let _ = urltest_node(&runtime, &handler, url, Duration::from_secs(2)).await;
+        let domain_hello = tokio::time::timeout(Duration::from_secs(1), recorded_hellos.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = urltest_node_addr(
+            &runtime,
+            &handler,
+            url,
+            "127.0.0.1:443".parse().unwrap(),
+            Duration::from_secs(2),
+        )
+        .await;
+        let address_hello = tokio::time::timeout(Duration::from_secs(1), recorded_hellos.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            *target_domains.lock(),
+            vec![Some("localhost".to_string()), None]
+        );
+        for hello in [domain_hello, address_hello] {
+            assert!(
+                hello
+                    .windows(b"localhost".len())
+                    .any(|part| part == b"localhost")
+            );
+        }
+
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut request = [0_u8; 1024];
+            let size = server.read(&mut request).await.unwrap();
+            assert!(
+                request[..size]
+                    .windows(b"Host: localhost\r\n".len())
+                    .any(|part| { part == b"Host: localhost\r\n" })
+            );
+            server
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        exchange_head(&mut client, "localhost").await.unwrap();
+        server.await.unwrap();
     }
 
     /// Spawn a minimal HTTP server answering every request with 204.
@@ -546,12 +906,36 @@ mod tests {
         assert!(exchange_head_h2(stream, "localhost").await.is_err());
     }
 
+    #[tokio::test]
+    async fn hysteria2_excludes_pre_write_dial_time() {
+        let addr = spawn_mock_http_server().await;
+        let node = Node {
+            id: uuid::Uuid::new_v4(),
+            name: "hysteria2".into(),
+            protocol: NodeProtocol::Hysteria2,
+            ..Default::default()
+        };
+        let elapsed = urltest_node_addr(
+            &crate::runtime::NodeRuntime::ephemeral(&node),
+            &DelayedDialHandler {
+                delay: Duration::from_millis(100),
+            },
+            "http://localhost/",
+            addr,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+    }
     #[test]
     fn test_normalize_and_parse_url() {
         assert_eq!(normalize_url(""), DEFAULT_URLTEST_URL);
+
         assert_eq!(
             normalize_url("http://www.gstatic.com/generate_204"),
-            DEFAULT_URLTEST_URL
+            "http://www.gstatic.com/generate_204"
         );
         assert_eq!(
             normalize_url("https://example.com/x"),
@@ -635,10 +1019,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_urltest_group_clears_latency_on_failure() {
+    async fn test_urltest_group_marks_failure_with_synthetic_sample() {
         // Plaintext HTTP server: every https measurement fails the TLS
-        // handshake, so the group run must clear latency history for both
-        // the dial-failing and the handshake-failing member.
+        // handshake, so the group run must append a synthetic penalty sample
+        // for both the dial-failing and the handshake-failing member.
         let addr = spawn_mock_http_server().await;
         let url = format!("https://{}:{}/", addr.ip(), addr.port());
 
@@ -676,12 +1060,19 @@ mod tests {
         assert!(results[0].1.is_err());
         assert!(results[1].1.is_err());
 
-        // Failure → history replaced by the synthetic penalty sample, so the
-        // stale 999ms no longer ranks the node.
+        // Failure → synthetic penalty sample on top of the retained history:
+        // the latest sample is the 10s placeholder (display-only) and a
+        // failure strike demotes the node, while the real 999ms moving
+        // average survives unpoisoned.
         for m in &members {
             assert_eq!(
                 alive_set.get_last_latency(m.id, ProbeDomain::Tcp, IpVersion::V4),
                 Some(Duration::from_secs(10))
+            );
+            assert!(alive_set.is_failure_demoted(m.id, ProbeDomain::Tcp, IpVersion::V4));
+            assert_eq!(
+                alive_set.get_moving_average(m.id, ProbeDomain::Tcp, IpVersion::V4),
+                Some(Duration::from_millis(999))
             );
         }
     }

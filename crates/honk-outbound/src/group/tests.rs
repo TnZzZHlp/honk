@@ -48,6 +48,59 @@ fn direct_selector_plan_fast_path_preserves_choice_default_and_health() {
         "plan-b"
     );
 }
+
+#[test]
+fn dead_single_leaf_remains_a_tcp_last_resort_only() {
+    let node = make_node(nid("last-resort"), "last-resort");
+    let single = make_group("single", GroupPolicy::Selector, vec![node.id]);
+    let child = make_group("child", GroupPolicy::Selector, vec![node.id]);
+    let parent = make_subgroup("parent", GroupPolicy::Selector, &["child"]);
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.report_unavailable_forced(node.id, ProbeDomain::Tcp, IpVersion::V4);
+    let manager = GroupManager::with_alive_set(
+        &[single.clone(), child.clone(), parent.clone()],
+        std::slice::from_ref(&node),
+        Some(Arc::clone(&alive)),
+    );
+
+    for group in ["single", "parent"] {
+        assert_eq!(
+            manager
+                .selection_plan_for_domain(group, ProbeDomain::Tcp, IpVersion::V4)
+                .nodes
+                .first()
+                .map(|node| node.name.as_str()),
+            Some("last-resort")
+        );
+        assert_eq!(
+            manager
+                .select_node_for_domain(group, ProbeDomain::Tcp, IpVersion::V4)
+                .map(|node| node.name.as_str()),
+            Some("last-resort")
+        );
+    }
+
+    for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+        alive.report_unavailable_forced(node.id, domain, IpVersion::V4);
+    }
+    assert!(
+        manager
+            .selection_plan_for_domain("single", ProbeDomain::DataUdp, IpVersion::V4)
+            .nodes
+            .is_empty()
+    );
+
+    let mut with_final = single;
+    with_final.final_outbound = Some("block".into());
+    let manager =
+        GroupManager::with_alive_set(&[with_final], std::slice::from_ref(&node), Some(alive));
+    assert!(
+        manager
+            .selection_plan_for_domain("single", ProbeDomain::Tcp, IpVersion::V4)
+            .nodes
+            .is_empty()
+    );
+}
 use chrono::Utc;
 
 fn nid(name: &str) -> uuid::Uuid {
@@ -124,6 +177,27 @@ fn test_selector_runtime_choice_overrides_default() {
 }
 
 #[test]
+fn selector_warm_node_keeps_configured_dead_leaf_and_resolves_nested_choice() {
+    let (a, b) = (nid("warm-a"), nid("warm-b"));
+    let nodes = vec![make_node(a, "warm-a"), make_node(b, "warm-b")];
+    let mut child = make_group("warm-child", GroupPolicy::Selector, vec![a, b]);
+    child.default = Some("warm-b".into());
+    let parent = make_subgroup("warm-parent", GroupPolicy::Selector, &["warm-child"]);
+    let alive = Arc::new(AliveDialerSet::new());
+    let manager = GroupManager::with_alive_set(&[child, parent], &nodes, Some(alive.clone()));
+
+    manager.set_selector_choice("warm-child", "warm-a");
+    alive.report_unavailable_forced(a, ProbeDomain::Tcp, IpVersion::V4);
+    assert_eq!(
+        manager
+            .selector_warm_node("warm-parent")
+            .map(|node| node.id),
+        Some(a),
+        "warm ownership follows the configured choice instead of liveness fallback"
+    );
+}
+
+#[test]
 fn test_not_found() {
     let n = make_node(nid("x"), "x");
     let m = GroupManager::new(&[make_group("g", GroupPolicy::Selector, vec![n.id])], &[n]);
@@ -196,10 +270,8 @@ fn test_idle_with_timeout() {
     let m = GroupManager::new(&[group], &nodes);
     // Never used → idle.
     assert!(m.is_group_idle("g"));
-    // Use it.
     m.select_node("g");
     assert!(!m.is_group_idle("g"));
-    // After 1s it's idle again.
     std::thread::sleep(Duration::from_secs(1));
     assert!(m.is_group_idle("g"));
 }
@@ -244,6 +316,28 @@ fn test_persist_callback_on_selector_change() {
     m.set_persist_callback(None);
     m.set_selector_choice("g", "a");
     assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn selector_change_callback_fires_only_for_effective_choice_changes() {
+    let node = make_node(nid("warm-callback"), "warm-callback");
+    let manager = GroupManager::new(
+        &[make_group(
+            "warm-callback-group",
+            GroupPolicy::Selector,
+            vec![node.id],
+        )],
+        &[node],
+    );
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    manager.set_selector_change_callback(Some(Arc::new(move || {
+        callback_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    })));
+
+    manager.set_selector_choice("warm-callback-group", "warm-callback");
+    manager.set_selector_choice("warm-callback-group", "warm-callback");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -314,7 +408,6 @@ fn test_interrupt_callback_urltest_switch() {
     assert_eq!(sel.name, "b");
     assert_eq!(calls.lock().unwrap().as_slice(), &["g".to_string()]);
 
-    // Re-selecting the same node fires nothing more.
     m.select_node("g");
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
@@ -751,7 +844,6 @@ fn test_fallback_first_alive_switch_and_no_flap_back() {
     assert_eq!(m.select_node("fb").unwrap().name, "a");
     assert_eq!(m.get_fallback_selection("fb"), Some("a".into()));
 
-    // Current pin dies → switch to the next alive node.
     alive.report_unavailable_forced(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
     assert_eq!(m.select_node("fb").unwrap().name, "b");
     assert_eq!(m.get_fallback_selection("fb"), Some("b".into()));
@@ -810,12 +902,10 @@ fn test_fallback_interrupt_on_switch() {
     assert_eq!(m.select_node("fb").unwrap().name, "a");
     assert!(calls.lock().unwrap().is_empty());
 
-    // Pin dies → switch fires the interrupt once.
     alive.report_unavailable_forced(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
     assert_eq!(m.select_node("fb").unwrap().name, "b");
     assert_eq!(calls.lock().unwrap().as_slice(), &["fb".to_string()]);
 
-    // Re-selecting the same pin fires nothing more.
     m.select_node("fb");
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
@@ -870,6 +960,14 @@ fn test_urltest_tcp_udp_separate_selections() {
     assert_eq!(
         m.get_urltest_selection_for_network("g", SelectionNetwork::Udp),
         Some("b".into())
+    );
+    assert_eq!(
+        m.selection_chain_for_network("g", SelectionNetwork::Tcp),
+        vec!["g", "a"]
+    );
+    assert_eq!(
+        m.selection_chain_for_network("g", SelectionNetwork::Udp),
+        vec!["g", "b"]
     );
 }
 
@@ -1472,14 +1570,13 @@ fn test_urltest_keeps_incumbent_within_tolerance_of_current_latency() {
     assert_eq!(m.select_node("g").unwrap().name, "a");
 }
 
-/// Lab scenario S3: a flaky node (fast when it works, but failing probes and
-/// dials) must not be re-adopted after a dial failure wipes its history. The
-/// sequence mirrors the control plane: probe failure kills the node (TCP
-/// threshold 1, synthetic timeout sample), recovery needs 2 successes, and a
-/// dial failure clears latency history + triggers a re-probe that can
-/// succeed. The incumbent must survive all of it.
+/// Lab scenario S3: a flaky node (fast when it works, but failing real dials)
+/// must not be re-adopted while the incumbent is healthy. Probe failures own
+/// liveness without creating ranking strikes; a dial failure demotes the node
+/// while retaining its real moving average, and tolerance then guards the
+/// incumbent against the flaky node's lower average.
 #[test]
-fn urltest_flaky_node_stays_demoted_after_history_clear() {
+fn urltest_flaky_node_stays_demoted_after_dial_failure() {
     let (na, nb, nc) = (nid("a"), nid("b"), nid("c"));
     let nodes = vec![make_node(na, "a"), make_node(nb, "b"), make_node(nc, "c")];
     let alive = Arc::new(AliveDialerSet::new());
@@ -1501,19 +1598,23 @@ fn urltest_flaky_node_stays_demoted_after_history_clear() {
     probe_ok(nid("c"), 42);
     assert_eq!(m.select_node("g").unwrap().name, "a");
 
-    // Probe failure on 'a' → dead + synthetic 10s sample → group moves to 'b'.
+    // One probe failure keeps 'a' alive and does not bypass tolerance.
     alive.mark_dead(nid("a"));
+    assert!(alive.is_alive_for(nid("a"), ProbeDomain::Tcp, IpVersion::V4));
+    assert_eq!(m.select_node("g").unwrap().name, "a");
+
+    // A real dial failure supplies the ranking strike and moves to 'b'.
+    alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
     assert_eq!(m.select_node("g").unwrap().name, "b");
 
-    // 'a' recovers after two good probes; its window still holds the
-    // synthetic sample, so the average stays unattractive.
+    // 'a' recovers after two good probes; 7ms beats b's 21ms but stays
+    // within the 50ms tolerance → hysteresis keeps 'b'.
     probe_ok(nid("a"), 7);
     probe_ok(nid("a"), 7);
     assert_eq!(m.select_node("g").unwrap().name, "b");
 
-    // Now the flaky loop: a user dial through 'a' fails → history cleared
-    // with a synthetic penalty sample, an emergency re-probe succeeds (the
-    // node works 60% of the time).
+    // Now the flaky loop: a user dial through 'a' fails → strike, an
+    // emergency re-probe succeeds (the node works 60% of the time).
     for round in 0..6 {
         alive.report_unavailable_traffic(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
         alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
@@ -1525,9 +1626,9 @@ fn urltest_flaky_node_stays_demoted_after_history_clear() {
         );
     }
 
-    // With no incumbent context at all, one dial failure still demotes the
-    // flaky node below the healthy alternative: the penalty sample keeps its
-    // moving average at seconds, not 7ms.
+    // When the incumbent itself fails a dial, its strike skips hysteresis
+    // and the group moves immediately; one lucky re-probe does not let it
+    // reclaim the rank against the new incumbent.
     let alive2 = Arc::new(AliveDialerSet::new());
     let m2 = GroupManager::with_alive_set(
         &[make_group("g2", GroupPolicy::URLTest, vec![na, nb])],
@@ -1538,6 +1639,7 @@ fn urltest_flaky_node_stays_demoted_after_history_clear() {
     probe_ok2(&alive2, nid("b"), 21);
     assert_eq!(m2.select_node("g2").unwrap().name, "a");
     alive2.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    assert_eq!(m2.select_node("g2").unwrap().name, "b");
     probe_ok2(&alive2, nid("a"), 7);
     assert_eq!(m2.select_node("g2").unwrap().name, "b");
 }
@@ -1551,37 +1653,37 @@ fn probe_ok2(alive: &AliveDialerSet, n: uuid::Uuid, ms: u64) {
     );
 }
 
-/// After a dial failure clears the node's latency history (sing-box
-/// `DeleteURLTestHistory` parity), the URLTest group's next selection must
-/// move to the next-best measured node instead of waiting for the probe
-/// cycle.
+/// Strike stickiness at ranking level: one lucky probe success after a dial
+/// failure does NOT clear the demotion — even when the challenger's latency
+/// would win by far. Two consecutive successes clear it, and then the
+/// challenger wins only because the gap exceeds tolerance.
 #[test]
-fn test_urltest_reselects_after_latency_cleared() {
-    let (n1, n2) = (nid("a"), nid("b"));
-    let nodes = vec![make_node(n1, "a"), make_node(n2, "b")];
+fn urltest_strike_demotion_needs_two_consecutive_successes() {
+    let (na, nb) = (nid("a"), nid("b"));
+    let nodes = vec![make_node(na, "a"), make_node(nb, "b")];
     let alive = Arc::new(AliveDialerSet::new());
     let m = GroupManager::with_alive_set(
-        &[make_group("g", GroupPolicy::URLTest, vec![n1, n2])],
+        &[make_group("g", GroupPolicy::URLTest, vec![na, nb])],
         &nodes,
         Some(alive.clone()),
     );
-    alive.record_probe_latency(
-        nid("a"),
-        ProbeDomain::Tcp,
-        IpVersion::V4,
-        Duration::from_millis(10),
-    );
-    alive.record_probe_latency(
-        nid("b"),
-        ProbeDomain::Tcp,
-        IpVersion::V4,
-        Duration::from_millis(100),
-    );
+    probe_ok2(&alive, nid("a"), 7);
+    probe_ok2(&alive, nid("b"), 21);
     assert_eq!(m.select_node("g").unwrap().name, "a");
 
-    // Dial to 'a' fails → history cleared → next selection is 'b'.
-    alive.clear_latency(nid("a"));
+    alive.record_dial_failure(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
     assert_eq!(m.select_node("g").unwrap().name, "b");
+
+    // One lucky success: the strike is still pending — 'a' stays demoted
+    // even though 7ms vs 200ms is far beyond tolerance.
+    probe_ok2(&alive, nid("a"), 7);
+    probe_ok2(&alive, nid("b"), 200);
+    assert_eq!(m.select_node("g").unwrap().name, "b");
+
+    // The second consecutive success clears the strike; with the gap beyond
+    // tolerance 'a' wins immediately.
+    probe_ok2(&alive, nid("a"), 7);
+    assert_eq!(m.select_node("g").unwrap().name, "a");
 }
 
 /// A URLTest group with a custom check_url ranks and filters by the
@@ -1617,7 +1719,9 @@ fn test_urltest_group_custom_check_url_selection() {
     assert_eq!(m.select_node("g").unwrap().name, "b");
 
     // b dies for the group's URL (but stays globally alive) → a wins.
-    alive.record_url_probe_failure("b", url);
+    for _ in 0..3 {
+        alive.record_url_probe_failure("b", url);
+    }
     assert!(alive.is_alive_for(nid("b"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(m.select_node("g").unwrap().name, "a");
 }
@@ -1646,8 +1750,10 @@ fn test_urltest_group_without_check_url_uses_global_state() {
         Duration::from_millis(100),
     );
     assert_eq!(m.select_node("g").unwrap().name, "a");
-    // A stray per-URL failure for 'a' must not leak into this group.
-    alive.record_url_probe_failure("a", "http://unrelated.example");
+    // Stray per-URL failures for 'a' must not leak into this group.
+    for _ in 0..3 {
+        alive.record_url_probe_failure("a", "http://unrelated.example");
+    }
     assert_eq!(m.select_node("g").unwrap().name, "a");
 }
 
@@ -1682,7 +1788,9 @@ fn test_nested_group_check_url_ranks_subgroups_by_tag() {
 
     // hk dies FOR THE PARENT'S URL (its own/global state untouched) →
     // the parent switches to us even though hk-1 is globally healthy.
-    alive.record_url_probe_failure("hk", url);
+    for _ in 0..3 {
+        alive.record_url_probe_failure("hk", url);
+    }
     assert!(alive.is_alive_for(nid("hk-1"), ProbeDomain::Tcp, IpVersion::V4));
     let sel = m.select_node("ai").unwrap();
     assert_eq!(sel.name, "us-1");

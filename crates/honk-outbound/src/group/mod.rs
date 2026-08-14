@@ -1,6 +1,7 @@
 //! Node group manager — Selector (manual), URLTest (auto lowest-latency with
 //! separate TCP/UDP selections), LoadBalance (per-group round-robin) and
-//! Fallback (sticky first-alive). Filters dead nodes via `AliveDialerSet`.
+//! Fallback (sticky first-alive). Filters dead nodes via `AliveDialerSet`, except
+//! that a sole TCP leaf with no `final` remains a last resort.
 //! Modeled after sing-box outbound groups.
 //!
 //! UDP candidate filtering is per-node: a node with both UDP probe domains
@@ -34,13 +35,7 @@ use crate::alive::{AliveDialerSet, IpVersion, ProbeDomain};
 
 use state::UrlTestSelections;
 
-pub use state::{InterruptCallback, PersistCallback};
-
-/// Tolerance for URLTest cache replacement: a new measurement must beat
-/// the current selection by at least `group.tolerance` ms.  Default 50 ms
-/// matches sing-box.
-#[allow(dead_code)]
-const DEFAULT_URLTEST_TOLERANCE_MS: u64 = 50;
+pub use state::{InterruptCallback, PersistCallback, SelectorChangeCallback};
 
 /// Maximum nesting depth for group → sub-group resolution. Construction-
 /// time cycle breaking keeps the group graph acyclic; this bound (plus the
@@ -123,22 +118,15 @@ impl SelectionEffects {
 /// keeps the hot path cheap.
 pub type SharedGroupManager = Arc<parking_lot::RwLock<Arc<GroupManager>>>;
 
-/// A dialable candidate of a group: a leaf node plus how the group
-/// reached it. Direct members carry their own node name as `tag`;
-/// candidates contributed by a nested sub-group carry the sub-group's tag
-/// (with `via` naming that sub-group) and the leaf the sub-group's own
-/// policy currently selects.
+/// A dialable candidate of a group: a leaf node plus the member tag that
+/// selected it. Direct members use their node name; nested candidates use
+/// the sub-group tag while retaining the leaf chosen by that sub-group.
 #[derive(Debug, Clone, Copy)]
 struct Candidate<'a> {
     /// Display tag: node name for direct members, sub-group tag for nested.
     tag: &'a str,
     /// Leaf node that would actually be dialed.
     node: &'a Node,
-    /// Sub-group tag through which the leaf was reached (`None` for direct
-    /// members). Kept for introspection/debugging; selection identity uses
-    /// `tag` alone.
-    #[allow(dead_code)]
-    via: Option<&'a str>,
 }
 
 pub struct GroupManager {
@@ -160,6 +148,8 @@ pub struct GroupManager {
     selector_choice: RwLock<HashMap<String, String>>,
     /// Invoked on selector choice changes (cache.db persistence hook).
     persist_callback: RwLock<Option<PersistCallback>>,
+    /// Wakes the generation-owned selector warm coordinator.
+    selector_change_callback: RwLock<Option<SelectorChangeCallback>>,
     /// Invoked on selection changes for groups with interrupt_connections.
     interrupt_callback: RwLock<Option<InterruptCallback>>,
 }
@@ -203,6 +193,7 @@ impl GroupManager {
             last_used: RwLock::new(HashMap::new()),
             selector_choice: RwLock::new(HashMap::new()),
             persist_callback: RwLock::new(None),
+            selector_change_callback: RwLock::new(None),
             interrupt_callback: RwLock::new(None),
         }
     }
@@ -212,7 +203,7 @@ impl GroupManager {
         self.select_node_for_domain(name, ProbeDomain::Tcp, IpVersion::V4)
     }
 
-    /// Select a single alive node for the given domain and IP version.
+    /// Select one eligible node, or a sole TCP leaf as the last resort.
     pub fn select_node_for_domain(
         &self,
         group_name: &str,
@@ -225,7 +216,9 @@ impl GroupManager {
         // constructing its transient candidate/visited vectors; nested
         // groups still take the guarded recursive path below.
         if group.policy == GroupPolicy::Selector && group.groups.is_empty() {
-            return self.pick_direct_selector(group, domain, ipver);
+            return self
+                .pick_direct_selector(group, domain, ipver)
+                .or_else(|| self.last_resort_tcp_leaf(group, domain));
         }
         let mut visited = Vec::with_capacity(MAX_GROUP_DEPTH);
         self.pick_in_group(
@@ -351,6 +344,7 @@ impl GroupManager {
                 mode: SelectionPlanMode::Authoritative,
                 nodes: self
                     .pick_direct_selector(group, domain, ipver)
+                    .or_else(|| self.last_resort_tcp_leaf(group, domain))
                     .into_iter()
                     .collect(),
             };
@@ -369,6 +363,12 @@ impl GroupManager {
                     != Duration::MAX
             });
         if candidates.is_empty() {
+            if let Some(node) = self.last_resort_tcp_leaf(group, domain) {
+                return SelectionPlan {
+                    mode: SelectionPlanMode::Authoritative,
+                    nodes: vec![node],
+                };
+            }
             return SelectionPlan {
                 mode: if group.policy == GroupPolicy::URLTest && !urltest_has_data {
                     SelectionPlanMode::ColdUrlTest

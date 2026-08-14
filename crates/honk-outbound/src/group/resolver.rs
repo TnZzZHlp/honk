@@ -20,7 +20,7 @@ impl GroupManager {
         let candidates =
             self.filter_alive_candidates(candidates, domain, ipver, group.check_url.as_deref());
         if candidates.is_empty() {
-            return None;
+            return self.last_resort_tcp_leaf(group, domain);
         }
         let network = SelectionNetwork::from_probe_domain(domain);
         Some(match group.policy {
@@ -58,7 +58,6 @@ impl GroupManager {
             .map(|node| Candidate {
                 tag: node.name.as_str(),
                 node,
-                via: None,
             })
             .collect();
         for sub_tag in &group.groups {
@@ -76,7 +75,6 @@ impl GroupManager {
                 out.push(Candidate {
                     tag: sub_tag.as_str(),
                     node: leaf,
-                    via: Some(sub_tag.as_str()),
                 });
             }
         }
@@ -143,6 +141,24 @@ impl GroupManager {
         out
     }
 
+    /// Keep a sole TCP leaf dialable when probe health cannot choose an alternative.
+    /// A real dial can then prove recovery without leaking traffic to another outbound.
+    /// Explicit `final` fallbacks and UDP health remain authoritative.
+    pub(super) fn last_resort_tcp_leaf<'a>(
+        &'a self,
+        group: &'a Group,
+        domain: ProbeDomain,
+    ) -> Option<&'a Node> {
+        if domain != ProbeDomain::Tcp || group.final_outbound.is_some() {
+            return None;
+        }
+        let leaves = self.leaf_nodes_in_group(&group.name);
+        match leaves.as_slice() {
+            [node] => Some(*node),
+            _ => None,
+        }
+    }
+
     fn collect_leaf_nodes<'a>(
         &'a self,
         group_name: &str,
@@ -200,17 +216,23 @@ impl GroupManager {
         result
     }
 
-    /// The selection chain from a group down to the leaf its current
-    /// selections resolve to: `[group, ..sub-group tags.., leaf node]`.
-    ///
-    /// Each step uses the group's current selection for its policy
-    /// (Selector: runtime choice → `default` → first member tag; URLTest:
-    /// cached TCP selection; Fallback: pinned tag). The chain stops at the
-    /// first group without a formed selection (a URLTest group before any
-    /// measurement, or LoadBalance which has no stable pick to report).
-    /// Intended for debugging/introspection — the clash `now` field keeps
-    /// showing the immediate member tag.
+    /// The current TCP selection chain from a group down to its leaf.
     pub fn selection_chain(&self, group_name: &str) -> Vec<String> {
+        self.selection_chain_for_network(group_name, SelectionNetwork::Tcp)
+    }
+
+    /// The current selection chain for one network: `[group, ..sub-groups, leaf]`.
+    ///
+    /// The chain stops at the first group without a formed selection (a
+    /// URLTest group before any measurement, or LoadBalance, which has no
+    /// stable pick). Callers that dial must snapshot this together with the
+    /// selection plan; reading it again after an await can combine a newer
+    /// group choice with an older physical connection.
+    pub fn selection_chain_for_network(
+        &self,
+        group_name: &str,
+        network: SelectionNetwork,
+    ) -> Vec<String> {
         let mut chain = vec![group_name.to_string()];
         let mut current = group_name.to_string();
         for _ in 0..MAX_GROUP_DEPTH {
@@ -225,19 +247,45 @@ impl GroupManager {
                     .cloned()
                     .or_else(|| group.default.clone())
                     .or_else(|| self.member_tags(group).first().map(|s| s.to_string())),
-                GroupPolicy::URLTest => self.get_urltest_selection(&group.name),
-                GroupPolicy::Fallback => self.get_fallback_selection(&group.name),
-                // Round-robin has no stable selection to report.
+                GroupPolicy::URLTest => {
+                    self.get_urltest_selection_for_network(&group.name, network)
+                }
+                GroupPolicy::Fallback => {
+                    self.get_fallback_selection_for_network(&group.name, network)
+                }
                 GroupPolicy::LoadBalance => None,
             };
             let Some(tag) = next else { break };
             if tag == current || chain.contains(&tag) {
-                break; // cycle guard
+                break;
             }
             chain.push(tag.clone());
             current = tag;
         }
         chain
+    }
+
+    /// Resolve a Selector's configured choice to the leaf that must remain
+    /// warm. Unlike traffic selection, an explicitly chosen direct node is
+    /// retained even while unhealthy so recovery can make it hot again.
+    /// Nested policies use their stable current selection; a cold/invalid
+    /// chain falls back to the next production TCP leaf without mutating it.
+    pub fn selector_warm_node(&self, group_name: &str) -> Option<&Node> {
+        let group = self.groups.get(group_name)?;
+        if group.policy != GroupPolicy::Selector {
+            return None;
+        }
+        if let Some(node) = self
+            .selection_chain(group_name)
+            .last()
+            .and_then(|name| self.node_by_name(name))
+        {
+            return Some(node);
+        }
+        self.peek_selection_plan_for_domain(group_name, ProbeDomain::Tcp, IpVersion::V4)
+            .nodes
+            .first()
+            .copied()
     }
 
     /// Flattened members for an explicit delay test: one `(tag, leaf)`

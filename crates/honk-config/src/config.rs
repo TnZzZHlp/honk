@@ -60,6 +60,13 @@ pub struct GlobalConfig {
     pub wan_interface: Vec<String>,
     #[serde(default)]
     pub auto_config_kernel_parameter: bool,
+    /// Root for generated state and relative runtime-supplied assets.
+    #[serde(default = "default_data_dir")]
+    pub data_dir: String,
+    /// Persist successfully fetched subscription bodies below the configured
+    /// runtime data directory so startup can recover without the network.
+    #[serde(default = "default_store_subscribe")]
+    pub store_subscribe: bool,
     #[serde(default = "default_tcp_check_urls")]
     pub tcp_check_url: Vec<String>,
     #[serde(default = "default_tcp_check_http_method")]
@@ -72,11 +79,6 @@ pub struct GlobalConfig {
     pub check_tolerance_ms: u64,
     #[serde(default = "default_dial_mode")]
     pub dial_mode: String,
-    // lan_tcp_mss is no longer used (link-local addressing eliminates the
-    // need for iptables TCPMSS clamping).  Parsed for backward compatibility.
-    #[serde(default = "default_lan_tcp_mss")]
-    #[allow(dead_code)]
-    pub lan_tcp_mss: u16,
     #[serde(default)]
     pub allow_insecure: bool,
     #[serde(default = "default_sniffing_timeout_ms")]
@@ -123,9 +125,9 @@ pub struct GlobalConfig {
     /// disables this independent warm-up path.
     #[serde(default = "default_udp_warm_node_count")]
     pub udp_warm_node_count: usize,
-    /// Process-wide cap on concurrent proxied dials (connect + protocol
-    /// handshake). Built-in direct/block dials are exempt — they are local
-    /// connects already bounded by the connection admission limit.
+    /// Process-wide cap on physical proxied connects and protocol handshakes.
+    /// Ready-pool hits, logical streams on warm generation transports, and
+    /// built-in direct/block dials are exempt.
     #[serde(default = "default_max_concurrent_dials")]
     pub max_concurrent_dials: usize,
 }
@@ -135,14 +137,13 @@ fn default_tproxy_port() -> u16 {
 }
 
 /// Host CIDRs (`addr/32`, `addr/128`) for every global-scoped address on
-/// `iface`, read via `ip -o addr show dev`. The literal `auto` resolves
-/// through the default route's dev. Missing interfaces/tools yield an
-/// empty list — best effort by design.
+/// `iface`. The literal `auto` resolves through the lowest-metric IPv4
+/// default route. Missing or unresolved interfaces yield an empty list.
 fn interface_host_cidrs(iface: &str) -> Vec<String> {
     let iface = iface.trim();
     let owned;
     let iface = if iface.eq_ignore_ascii_case("auto") {
-        owned = default_route_iface().unwrap_or_default();
+        owned = default_route_interface().unwrap_or_default();
         if owned.is_empty() {
             return Vec::new();
         }
@@ -193,20 +194,38 @@ fn interface_host_cidrs(iface: &str) -> Vec<String> {
     cidrs
 }
 
-/// Interface name owning the first default route, if any
-/// (/proc/net/route — no `ip route` subprocess needed).
-fn default_route_iface() -> Option<String> {
+/// Interface owning the lowest-metric IPv4 default route.
+pub fn default_route_interface() -> Option<String> {
     let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    default_route_interface_from(&text)
+}
+
+/// Parse `/proc/net/route` and select a real destination/mask-zero route.
+pub fn default_route_interface_from(text: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
     for line in text.lines().skip(1) {
-        let mut tokens = line.split_whitespace();
-        let (Some(name), Some(dest)) = (tokens.next(), tokens.next()) else {
+        let mut fields = line.split_whitespace();
+        let Some(interface) = fields.next() else {
             continue;
         };
-        if dest == "00000000" {
-            return Some(name.to_string());
+        let Some(destination) = fields.next() else {
+            continue;
+        };
+        let Some(metric) = fields.nth(4) else {
+            continue;
+        };
+        let Some(mask) = fields.next() else {
+            continue;
+        };
+        if destination != "00000000" || mask != "00000000" {
+            continue;
+        }
+        let metric = metric.parse::<u32>().unwrap_or(u32::MAX);
+        if best.as_ref().is_none_or(|(current, _)| metric < *current) {
+            best = Some((metric, interface.to_string()));
         }
     }
-    None
+    best.map(|(_, interface)| interface)
 }
 
 fn default_tproxy_mark() -> u32 {
@@ -221,11 +240,7 @@ fn default_log_level() -> String {
     "info".into()
 }
 fn default_tcp_check_urls() -> Vec<String> {
-    vec![
-        "http://cp.cloudflare.com".into(),
-        "1.1.1.1".into(),
-        "2606:4700:4700::1111".into(),
-    ]
+    vec!["https://www.gstatic.com/generate_204".into()]
 }
 fn default_tcp_check_http_method() -> String {
     "HEAD".into()
@@ -245,9 +260,6 @@ fn default_check_tolerance_ms() -> u64 {
 }
 fn default_dial_mode() -> String {
     "domain".into()
-}
-fn default_lan_tcp_mss() -> u16 {
-    0
 }
 fn default_sniffing_timeout_ms() -> u64 {
     30
@@ -279,6 +291,12 @@ fn default_preconnect_node_count() -> usize {
 fn default_udp_warm_node_count() -> usize {
     0
 }
+fn default_data_dir() -> String {
+    crate::paths::DEFAULT_DATA_DIR.to_string()
+}
+fn default_store_subscribe() -> bool {
+    true
+}
 fn default_max_concurrent_dials() -> usize {
     64
 }
@@ -296,13 +314,14 @@ impl Default for GlobalConfig {
             lan_interface: vec![],
             wan_interface: vec![],
             auto_config_kernel_parameter: false,
+            data_dir: default_data_dir(),
+            store_subscribe: default_store_subscribe(),
             tcp_check_url: default_tcp_check_urls(),
             tcp_check_http_method: default_tcp_check_http_method(),
             udp_check_dns: default_udp_check_dns(),
             check_interval_secs: default_check_interval_secs(),
             check_tolerance_ms: default_check_tolerance_ms(),
             dial_mode: default_dial_mode(),
-            lan_tcp_mss: default_lan_tcp_mss(),
             allow_insecure: false,
             sniffing_timeout_ms: default_sniffing_timeout_ms(),
             tls_implementation: default_tls_impl(),
@@ -385,21 +404,9 @@ impl Config {
         }
     }
 
-    /// Inject must-direct routing rules for every address assigned to the
-    /// configured lan/wan interfaces, so traffic to the gateway itself
-    /// (admin UI, SSH, clash API) bypasses the proxy even when every node
-    /// is dead. `must` rules never finalize, so user rules can still
-    /// override; without any match these save local traffic from a
-    /// proxied fallback (and from the eBPF fail-closed drop when the
-    /// fallback outbound is down).
-    ///
-    /// Best-effort and idempotent: interfaces that cannot be read
-    /// (missing, `auto` without a default route) are skipped.
-    pub fn ensure_local_direct_rules(&mut self) {
-        const MARK: &str = "__local_direct_";
-        if self.routing.rules.iter().any(|r| r.name.starts_with(MARK)) {
-            return;
-        }
+    /// Current host CIDRs on configured LAN/WAN interfaces. Missing
+    /// interfaces and an unresolved `auto` entry are omitted.
+    pub fn local_direct_cidrs(&self) -> Vec<String> {
         let mut cidrs = Vec::new();
         for iface in &self.global.lan_interface {
             cidrs.extend(interface_host_cidrs(iface));
@@ -409,11 +416,41 @@ impl Config {
         }
         cidrs.sort();
         cidrs.dedup();
+        cidrs
+    }
+
+    /// Inject must-direct routing rules for every address assigned to the
+    /// configured lan/wan interfaces, so traffic to the gateway itself
+    /// (admin UI, SSH, clash API) bypasses the proxy even when every node
+    /// is dead. `must` rules never finalize, so user rules can still
+    /// override; without any match these save local traffic from a
+    /// proxied fallback (and from the eBPF fail-closed drop when the
+    /// fallback outbound is down).
+    ///
+    /// Best-effort and idempotent: interfaces that cannot be read
+    /// (missing, `auto` without a default route) are skipped. Returns whether
+    /// the generated address set changed.
+    pub fn ensure_local_direct_rules(&mut self) -> bool {
+        const MARK: &str = "__local_direct_";
+        let mut previous: Vec<String> = self
+            .routing
+            .rules
+            .iter()
+            .filter_map(|rule| rule.name.strip_prefix(MARK).map(str::to_owned))
+            .collect();
+        previous.sort();
+        previous.dedup();
+        self.routing
+            .rules
+            .retain(|rule| !rule.name.starts_with(MARK));
+
+        let cidrs = self.local_direct_cidrs();
+        let changed = previous != cidrs;
         for cidr in cidrs {
             self.routing.rules.push(crate::routing::RoutingRule {
                 name: format!("{MARK}{cidr}"),
                 condition: crate::routing::RoutingCondition {
-                    ip: vec![cidr.clone()],
+                    ip: vec![cidr],
                     ..Default::default()
                 },
                 outbound: crate::routing::RoutingOutbound::Simple("direct".to_string()),
@@ -422,6 +459,7 @@ impl Config {
                 mark: 0,
             });
         }
+        changed
     }
 
     pub fn from_file(path: &str) -> Result<Self, crate::ConfigError> {
@@ -504,12 +542,44 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
+        let data_dir = std::path::Path::new(&self.global.data_dir);
+        if self.global.data_dir.is_empty() || !data_dir.is_absolute() {
+            return Err(crate::ConfigError::Validation(
+                "global.data_dir must be a non-empty absolute path".into(),
+            ));
+        }
+
+        self.dns
+            .bind_endpoint()
+            .map_err(|error| crate::ConfigError::Validation(error.to_string()))?;
+
         // The eBPF datapath has the mark compiled in; userspace cannot inject
         // a different value, so a custom mark would silently break the proxy.
         if self.global.tproxy_mark != default_tproxy_mark() {
             return Err(crate::ConfigError::Validation(format!(
                 "global.tproxy_mark must be {:#x} (compiled into the eBPF datapath)",
                 default_tproxy_mark()
+            )));
+        }
+        let reserved = crate::routing::DATAPATH_RESERVED_MARK_MASK;
+        if self.global.so_mark_from_dae & reserved != 0 {
+            return Err(crate::ConfigError::Validation(format!(
+                "global.so_mark_from_dae ({:#x}) overlaps datapath-reserved skb mark bits {reserved:#x}",
+                self.global.so_mark_from_dae
+            )));
+        }
+        for (index, rule) in self.routing.rules.iter().enumerate() {
+            if rule.mark & reserved == 0 {
+                continue;
+            }
+            let rule_name = if rule.name.is_empty() {
+                format!("routing.rules[{index}].mark")
+            } else {
+                format!("routing rule '{}'.mark", rule.name)
+            };
+            return Err(crate::ConfigError::Validation(format!(
+                "{rule_name} ({:#x}) overlaps datapath-reserved skb mark bits {reserved:#x}",
+                rule.mark
             )));
         }
         // Content-derived IDs collide when two nodes share protocol, server,
@@ -553,6 +623,33 @@ impl Config {
                     node.name, node.transport
                 )));
             }
+            if let Some(flow) = node.flow.as_deref() {
+                if node.reality_public_key.is_none() && !node.tls {
+                    return Err(crate::ConfigError::Validation(format!(
+                        "Node '{}' sets flow '{}' without TLS or REALITY",
+                        node.name, flow
+                    )));
+                }
+                if flow != "xtls-rprx-vision" {
+                    return Err(crate::ConfigError::Validation(format!(
+                        "Node '{}' has unsupported flow '{}' (expected xtls-rprx-vision)",
+                        node.name, flow
+                    )));
+                }
+            }
+            if node.protocol == crate::types::NodeProtocol::VLess
+                && node
+                    .encryption
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty() && value != "none")
+                && node.flow.as_deref().is_some_and(|flow| !flow.is_empty())
+            {
+                return Err(crate::ConfigError::Validation(format!(
+                    "Node '{}' combines VLESS Encryption with flow; this combination is unsupported",
+                    node.name
+                )));
+            }
+            node.validate_vless_mode()?;
             // direct/block are the injected built-ins; a user node may
             // neither take their names nor their protocols.
             if matches!(
@@ -594,6 +691,64 @@ mod builtin_nodes_tests {
     use super::*;
 
     #[test]
+    fn test_validate_accepts_supported_dns_bind() {
+        let mut config = Config::default();
+        config.dns.bind = "tcp+udp://localhost:0".into();
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_structured_dns_bind_clearly() {
+        let config = Config::from_json_str(r#"{"dns":{"bind":"udp://localhost"}}"#).unwrap();
+        let error = config.validate().unwrap_err();
+        assert!(matches!(error, crate::ConfigError::Validation(_)));
+        assert!(
+            error.to_string().contains("dns.bind"),
+            "validation error must identify dns.bind: {error}"
+        );
+    }
+
+    #[test]
+    fn test_validate_requires_absolute_data_dir() {
+        let mut config = Config::default();
+        assert_eq!(config.global.data_dir, crate::paths::DEFAULT_DATA_DIR);
+        config.validate().unwrap();
+
+        for invalid in ["", "relative/data"] {
+            config.global.data_dir = invalid.into();
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("global.data_dir"));
+        }
+    }
+
+    #[test]
+    fn test_validate_rejects_datapath_reserved_routing_marks() {
+        let mut config = Config::default();
+        config.routing.rules.push(crate::routing::RoutingRule {
+            name: "reserved-mark".into(),
+            condition: crate::routing::RoutingCondition::default(),
+            outbound: crate::routing::RoutingOutbound::Simple("direct".into()),
+            priority: 0,
+            must: false,
+            mark: 0,
+        });
+
+        for reserved_bit in [0x4000_0000, 0x8000_0000] {
+            config.routing.rules[0].mark = reserved_bit;
+            let error = config
+                .validate()
+                .expect_err("reserved routing mark must fail");
+            assert!(error.to_string().contains("reserved skb mark"), "{error}");
+        }
+
+        config.routing.rules[0].mark = 0x3fff_ffff;
+        config.global.so_mark_from_dae = 0x8000_0000;
+        assert!(config.validate().is_err());
+        config.global.so_mark_from_dae = 0;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
     fn test_validate_rejects_unknown_transport() {
         let mut config = Config::default();
         config.nodes.push(crate::node::Node {
@@ -611,6 +766,60 @@ mod builtin_nodes_tests {
             config.nodes[0].transport = ok.into();
             assert!(config.validate().is_ok(), "transport '{ok}' must pass");
         }
+    }
+
+    #[test]
+    fn test_validate_rejects_vless_mode_conflicts() {
+        let base = crate::node::Node::from_share_link(
+            "vless://uuid@example.com:443?vless_mode=h2mux#vless",
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.nodes.push(base.clone());
+        assert!(config.validate().is_ok());
+
+        for mode in [
+            crate::node::WireMode::UotV2,
+            crate::node::WireMode::H2mux,
+            crate::node::WireMode::H2muxPadded,
+            crate::node::WireMode::MuxCool,
+        ] {
+            config.nodes[0] = base.clone();
+            config.nodes[0].vless_mode = mode;
+            config.nodes[0].flow = Some("xtls-rprx-vision".into());
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("with flow")
+            );
+        }
+        config.nodes[0] = base.clone();
+        config.nodes[0].vless_mode = crate::node::WireMode::Xudp;
+        config.nodes[0].flow = Some("xtls-rprx-vision".into());
+        assert!(config.validate().is_ok());
+
+        config.nodes[0] = base.clone();
+        config.nodes[0].encryption = Some("mlkem768x25519plus.native.1rtt.key".into());
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("with VLESS Encryption")
+        );
+
+        config.nodes[0] = base;
+        config.nodes[0].protocol = crate::types::NodeProtocol::Trojan;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("non-VLESS protocol")
+        );
     }
 
     #[test]
@@ -692,11 +901,11 @@ mod builtin_nodes_tests {
     }
 
     #[test]
-    fn test_ensure_local_direct_rules_injects_and_is_idempotent() {
+    fn test_ensure_local_direct_rules_injects_refreshes_and_is_idempotent() {
         let mut config = Config::default();
         config.global.wan_interface =
             vec!["lo".to_string(), "definitely-not-an-iface0".to_string()];
-        config.ensure_local_direct_rules();
+        assert!(config.ensure_local_direct_rules());
 
         let injected: Vec<_> = config
             .routing
@@ -712,12 +921,25 @@ mod builtin_nodes_tests {
             "loopback v4 must be injected: {injected:?}"
         );
         assert!(injected.iter().all(|r| r.must));
-        assert!(injected.iter().all(
-            |r| matches!(&r.outbound, crate::routing::RoutingOutbound::Simple(o) if o == "direct")
-        ));
+        assert!(
+            injected
+                .iter()
+                .all(|rule| rule.outbound.as_str() == "direct")
+        );
 
         let count = config.routing.rules.len();
-        config.ensure_local_direct_rules();
+        assert!(!config.ensure_local_direct_rules());
         assert_eq!(config.routing.rules.len(), count, "must be idempotent");
+
+        config.global.wan_interface = vec!["definitely-not-an-iface0".to_string()];
+        assert!(config.ensure_local_direct_rules());
+        assert!(
+            config
+                .routing
+                .rules
+                .iter()
+                .all(|rule| !rule.name.starts_with("__local_direct_")),
+            "stale generated rules must be removed"
+        );
     }
 }

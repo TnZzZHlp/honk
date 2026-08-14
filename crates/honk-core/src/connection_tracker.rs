@@ -113,6 +113,14 @@ impl ConnectionTracker {
         }
     }
 
+    /// Attach process metadata after registration. A missing entry means the
+    /// flow closed before the blocking `/proc` lookup completed.
+    pub fn update_process_path(&self, id: &str, process_path: String) {
+        if let Some(mut entry) = self.entries.get_mut(id) {
+            entry.process_path = Some(process_path);
+        }
+    }
+
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &str) {
         self.entries.remove(id);
@@ -125,11 +133,6 @@ impl ConnectionTracker {
             .map(|ref_multi| ref_multi.value().snapshot())
             .collect()
     }
-
-    /// Force-remove a connection by ID (for admin-initiated close).
-    pub fn close_connection(&self, id: &str) {
-        self.entries.remove(id);
-    }
 }
 
 impl Default for ConnectionTracker {
@@ -137,6 +140,3 @@ impl Default for ConnectionTracker {
         Self::new()
     }
 }
-
-/// Convenience: shared tracker reference used throughout the control plane.
-pub type SharedTracker = Arc<ConnectionTracker>;

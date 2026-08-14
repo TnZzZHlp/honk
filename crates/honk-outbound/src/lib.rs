@@ -12,6 +12,7 @@ pub mod group;
 pub mod proxy;
 pub mod quic;
 pub mod quic_boring;
+pub mod reality;
 pub mod runtime;
 pub(crate) mod session;
 pub mod tls;
@@ -20,6 +21,7 @@ pub mod util;
 
 pub use proxy::{
     AsyncReadWrite, PacketOutbound, PacketTransport, PreparedUdpTransport, ProbeableOutbound,
-    ProtocolEntry, ProxyRegistry, ProxyStream, TcpOutbound, UdpWarmStatus, WarmableOutbound,
+    ProtocolEntry, ProxyRegistry, ProxyStream, TcpOutbound, WarmOutcome, WarmRequirement,
+    WarmableOutbound,
 };
 pub use util::{connect_marked, connect_marked_addr, connect_outbound, udp_marked_bind};

@@ -31,17 +31,14 @@ fn test_parse_url_host_strips_path_and_missing_scheme() {
         AliveDialerSet::parse_url_host("http://www.google-analytics.com/generate_204").as_deref(),
         Some("www.google-analytics.com")
     );
-    // No scheme at all.
     assert_eq!(
         AliveDialerSet::parse_url_host("www.google-analytics.com/generate_204").as_deref(),
         Some("www.google-analytics.com")
     );
-    // Path + port + query.
     assert_eq!(
         AliveDialerSet::parse_url_host("https://example.com:8443/check?q=1#f").as_deref(),
         Some("example.com")
     );
-    // Bracketed IPv6 with port and path, scheme or not.
     assert_eq!(
         AliveDialerSet::parse_url_host("http://[2606:4700:4700::1111]:443/").as_deref(),
         Some("2606:4700:4700::1111")
@@ -111,10 +108,13 @@ fn test_merge_check_addrs_dedup() {
 fn test_alive_set_basic() {
     let set = AliveDialerSet::new();
     assert!(set.is_alive(id(1)));
-    // TCP probe threshold = 1 (Go: immediate death on probe failure):
-    // the first failure already marks the node dead.
+    // TCP probe threshold = 3: one transient failure must not kill the
+    // node; three consecutive failures do.
     set.mark_dead_for(id(1), ProbeDomain::Tcp, IpVersion::V4);
-    assert!(!set.is_alive(id(1)), "TCP should die after 1 probe failure");
+    assert!(set.is_alive(id(1)), "TCP survives one probe failure");
+    set.mark_dead_for(id(1), ProbeDomain::Tcp, IpVersion::V4);
+    set.mark_dead_for(id(1), ProbeDomain::Tcp, IpVersion::V4);
+    assert!(!set.is_alive(id(1)), "TCP dies after 3 probe failures");
     // DNS UDP probe threshold = 3 — verify per-protocol thresholds
     assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
     set.mark_dead_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4);
@@ -123,7 +123,6 @@ fn test_alive_set_basic() {
     assert!(set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
     set.mark_dead_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4);
     assert!(!set.is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
-    // Mark alive should restore all domains
     set.mark_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4);
     assert!(set.is_alive(id(1)));
 }
@@ -210,6 +209,77 @@ fn test_probe_cooldown_backoff() {
 }
 
 #[test]
+fn test_network_change_bypasses_backoff_but_requires_fresh_success() {
+    let set = AliveDialerSet::new();
+    let node_id = id(1);
+    set.register_node(node_id, "n1".into(), "127.0.0.1:1".into());
+    set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
+    {
+        let mut states = set.states.write();
+        let state =
+            &mut states.get_mut(&node_id).unwrap()[alive_index(ProbeDomain::Tcp, IpVersion::V4)];
+        state.cooldown_until = Instant::now() + Duration::from_secs(300);
+    }
+    assert!(!set.is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4));
+    assert!(!set.should_probe(node_id, ProbeDomain::Tcp, IpVersion::V4));
+    let mut trigger_rx = set.take_trigger_rx().expect("trigger receiver");
+
+    set.notify_network_change();
+
+    assert!(set.should_probe(node_id, ProbeDomain::Tcp, IpVersion::V4));
+    assert_eq!(trigger_rx.try_recv(), Ok(node_id));
+    assert!(!set.is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4));
+    set.record_probe_latency(
+        node_id,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        Duration::from_millis(10),
+    );
+    assert!(set.is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+#[tokio::test]
+async fn test_recovery_cycle_probes_due_dead_nodes() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let set = Arc::new(AliveDialerSet::new());
+    let node_id = id(2);
+    set.register_node(
+        node_id,
+        "n2".into(),
+        listener.local_addr().unwrap().to_string(),
+    );
+    set.report_unavailable_forced(node_id, ProbeDomain::Tcp, IpVersion::V4);
+    {
+        let mut states = set.states.write();
+        let state =
+            &mut states.get_mut(&node_id).unwrap()[alive_index(ProbeDomain::Tcp, IpVersion::V4)];
+        state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+        state.cooldown_until = Instant::now();
+    }
+
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+
+    assert!(set.is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+#[tokio::test]
+async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
+    let set = Arc::new(AliveDialerSet::new());
+    let node_id = id(3);
+    set.register_node(node_id, "n3".into(), "127.0.0.1:1".into());
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
+    set.report_unavailable_forced(node_id, ProbeDomain::DataUdp, IpVersion::V4);
+    assert!(!set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+
+    assert!(set.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(set.is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6));
+}
+
+#[test]
 fn test_sticky_cache_ttl() {
     let c = StickyCache::new(Duration::from_millis(10));
     c.set_sticky(
@@ -234,12 +304,10 @@ async fn test_urltest_idle_suspension() {
     assert!(set.is_urltest_group_idle("g"));
     assert!(set.is_probe_suspended(id(1)));
 
-    // Activity wakes the group.
     set.mark_group_active("g");
     assert!(!set.is_urltest_group_idle("g"));
     assert!(!set.is_probe_suspended(id(1)));
 
-    // After the idle timeout it goes idle again.
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(set.is_urltest_group_idle("g"));
     assert!(set.is_probe_suspended(id(1)));
@@ -270,7 +338,6 @@ async fn test_health_cycle_skips_idle_urltest_nodes() {
         "ungrouped node must be probed"
     );
 
-    // Wake the group → next cycle probes n1 again.
     set.mark_group_active("g");
     set.run_health_check_cycle(Duration::from_millis(200)).await;
     assert!(
@@ -289,8 +356,10 @@ fn test_push_ebpf_uses_outbound_resolver() {
         calls2.lock().unwrap().push((o, d, ip, alive));
     }));
 
-    // No resolver installed → legacy outbound 0.
-    set.mark_dead(id(1)); // Tcp×V4+V6
+    // No resolver installed → legacy outbound 0. TCP dies at 3 failures.
+    for _ in 0..3 {
+        set.mark_dead(id(1)); // Tcp×V4+V6
+    }
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         &[(0u8, 0u32, 0u32, false), (0u8, 0u32, 1u32, false)]
@@ -302,8 +371,10 @@ fn test_push_ebpf_uses_outbound_resolver() {
             if node == id(2) { Some(5u8) } else { None }
         },
     )));
-    set.mark_dead(id(2));
-    set.mark_dead(id(3));
+    for _ in 0..3 {
+        set.mark_dead(id(2));
+        set.mark_dead(id(3));
+    }
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         &[
@@ -312,26 +383,6 @@ fn test_push_ebpf_uses_outbound_resolver() {
             (5u8, 0u32, 0u32, false),
             (5u8, 0u32, 1u32, false),
         ]
-    );
-}
-
-#[test]
-fn test_clear_latency() {
-    let set = AliveDialerSet::new();
-    set.record_probe_latency(
-        id(1),
-        ProbeDomain::Tcp,
-        IpVersion::V4,
-        Duration::from_millis(42),
-    );
-    assert_eq!(
-        set.get_last_latency(id(1), ProbeDomain::Tcp, IpVersion::V4),
-        Some(Duration::from_millis(42))
-    );
-    set.clear_latency(id(1));
-    assert_eq!(
-        set.get_last_latency(id(1), ProbeDomain::Tcp, IpVersion::V4),
-        None
     );
 }
 
@@ -375,6 +426,71 @@ fn test_sync_urltest_groups_full_refresh() {
     set.sync_urltest_groups(&[("g3".into(), vec![id(1)], None)]);
     assert!(!set.is_urltest_group_idle("g1")); // removed → never idle
     assert!(!set.is_probe_suspended(id(2))); // no groups → not suspended
+}
+struct MockHttpProber {
+    result: HttpProbeResult,
+}
+
+impl HttpProber for MockHttpProber {
+    fn probe_http(
+        &self,
+        _node_name: &str,
+        _addr: std::net::SocketAddr,
+        _url: &str,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeResult> + Send + 'static>> {
+        let result = self.result.clone();
+        Box::pin(async move { result })
+    }
+}
+
+#[tokio::test]
+async fn warm_http_probe_is_the_only_result_recorded_as_latency() {
+    let set = AliveDialerSet::new();
+    set.register_node(id(1), "n1".into(), "127.0.0.1:1".into());
+    set.set_http_probe(
+        Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::from_millis(42)),
+        }),
+        "http://127.0.0.1/".into(),
+        "HEAD".into(),
+    )
+    .await;
+
+    assert!(set.probe_node(id(1), Duration::from_millis(200)).await);
+    assert_eq!(
+        set.get_last_latency(id(1), ProbeDomain::Tcp, IpVersion::V4),
+        Some(Duration::from_millis(42))
+    );
+
+    for result in [
+        HttpProbeResult::SetupFailure("connect refused".into()),
+        HttpProbeResult::ExchangeFailure("HTTP read failed".into()),
+    ] {
+        let set = AliveDialerSet::new();
+        set.record_probe_latency(
+            id(1),
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(42),
+        );
+        set.set_http_probe(
+            Arc::new(MockHttpProber { result }),
+            "http://127.0.0.1/".into(),
+            "HEAD".into(),
+        )
+        .await;
+        assert!(!set.probe_node(id(1), Duration::from_millis(200)).await);
+        assert_eq!(
+            set.get_last_real_sample(id(1), ProbeDomain::Tcp, IpVersion::V4)
+                .map(|sample| sample.0),
+            Some(Duration::from_millis(42)),
+            "a failed health signal must not become a ranking latency"
+        );
+        assert!(
+            !set.is_failure_demoted(id(1), ProbeDomain::Tcp, IpVersion::V4),
+            "periodic probe failure must not become a dial-failure strike"
+        );
+    }
 }
 
 struct MockUdpProber {
@@ -598,8 +714,14 @@ fn test_death_callback_fires_on_flip_only() {
         calls2.lock().unwrap().push(node);
     })));
 
-    // Unregistered → outside grace; TCP probe threshold is 1. mark_dead
+    // Unregistered → outside grace; TCP probe threshold is 3. mark_dead
     // covers both IP versions → one call per flipped (domain, ipver).
+    set.mark_dead(id(1));
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "no flip before the threshold"
+    );
+    set.mark_dead(id(1));
     set.mark_dead(id(1));
     assert_eq!(calls.lock().unwrap().len(), 2);
 
@@ -655,7 +777,13 @@ fn test_url_probe_state_independence() {
         Some(Duration::from_millis(40))
     );
 
-    // One failure kills (TCP-probe parity) — for url_a only.
+    // Three consecutive failures kill (TCP-probe parity) — for url_a only.
+    set.record_url_probe_failure("n1", url_a);
+    assert!(
+        set.is_alive_for_url("n1", url_a),
+        "one failure is not death"
+    );
+    set.record_url_probe_failure("n1", url_a);
     set.record_url_probe_failure("n1", url_a);
     assert!(!set.is_alive_for_url("n1", url_a));
     assert!(set.is_alive_for_url("n1", url_b), "other URL unaffected");
@@ -739,4 +867,143 @@ async fn test_direct_probe_uses_direct_check_addr() {
         )
         .await
     );
+}
+
+/// Failure demotion is sticky: a dial failure adds a strike that only
+/// max(strikes, 2) consecutive real probe successes clear — one lucky
+/// success never re-ranks a flaky node.
+#[test]
+fn test_failure_demotion_needs_consecutive_successes() {
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    let probe_ok = |ms: u64| {
+        set.record_probe_latency(
+            node,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(ms),
+        );
+    };
+    let demoted = || set.is_failure_demoted(node, ProbeDomain::Tcp, IpVersion::V4);
+
+    probe_ok(10);
+    assert!(!demoted());
+
+    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    assert!(demoted());
+    probe_ok(10);
+    assert!(demoted(), "one success must not clear the strike");
+    probe_ok(10);
+    assert!(!demoted(), "two consecutive successes clear it");
+
+    // A fresh failure resets the clear progress: the success between the
+    // two failures no longer counts toward the clear.
+    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    probe_ok(10);
+    set.record_dial_failure(node, ProbeDomain::Tcp, IpVersion::V4);
+    probe_ok(10);
+    assert!(demoted(), "progress was reset by the second failure");
+    probe_ok(10);
+    assert!(!demoted());
+}
+
+/// Real-traffic fast path: three consecutive dials far above the node's own
+/// EMA demote it (synthetic strike + emergency-probe signal); mixed
+/// fast/slow sequences never do.
+#[test]
+fn test_report_dial_latency_demotes_after_three_slow_dials() {
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    let report = |ms: u64| {
+        set.report_dial_latency(
+            node,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(ms),
+        )
+    };
+
+    // Warmup: the EMA learns ~100ms without judging.
+    assert!(!report(100));
+    assert!(!report(100));
+    assert!(!report(100));
+
+    // 400ms > max(min(2×100, 100+500), 250) = 250ms → slow; two in a row are
+    // not enough, the third consecutive one demotes.
+    assert!(!report(400));
+    assert!(!report(400));
+    assert!(report(400), "third consecutive slow dial demotes");
+    assert!(set.is_failure_demoted(node, ProbeDomain::Tcp, IpVersion::V4));
+
+    // Streak resets on any fast dial: slow,slow,fast,slow,slow never
+    // reaches three consecutive.
+    let node2 = id(2);
+    let report2 = |ms: u64| {
+        set.report_dial_latency(
+            node2,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(ms),
+        )
+    };
+    report2(100);
+    report2(100);
+    report2(100);
+    assert!(!report2(400));
+    assert!(!report2(400));
+    assert!(!report2(100), "fast dial resets the streak");
+    assert!(!report2(400));
+    assert!(!report2(400));
+    assert!(!set.is_failure_demoted(node2, ProbeDomain::Tcp, IpVersion::V4));
+}
+
+/// Fast-node floor: a ~60ms-EMA incumbent roughly doubling under load
+/// (~120ms dials) is normal, not degradation — the 250ms floor keeps the
+/// threshold from collapsing to 2×EMA and flapping URLTest.
+#[test]
+fn test_report_dial_latency_floor_covers_fast_node_load_jitter() {
+    let set = AliveDialerSet::new();
+    let node = id(3);
+    let report = |ms: u64| {
+        set.report_dial_latency(
+            node,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(ms),
+        )
+    };
+
+    report(60);
+    report(60);
+    report(60);
+    for _ in 0..10 {
+        assert!(!report(120), "2×EMA below the 250ms floor is never slow");
+    }
+    assert!(!set.is_failure_demoted(node, ProbeDomain::Tcp, IpVersion::V4));
+
+    // Real degradation past the floor still demotes in three dials.
+    assert!(!report(400));
+    assert!(!report(400));
+    assert!(report(400));
+}
+
+/// Built-in direct/block nodes are exempt: local-egress latency is not
+/// node quality.
+#[test]
+fn test_report_dial_latency_ignores_builtin_nodes() {
+    let set = AliveDialerSet::new();
+    for _ in 0..6 {
+        assert!(!set.report_dial_latency(
+            DIRECT_NODE_ID,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_secs(9),
+        ));
+        assert!(!set.report_dial_latency(
+            BLOCK_NODE_ID,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_secs(9),
+        ));
+    }
 }

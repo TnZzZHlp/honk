@@ -142,6 +142,105 @@ impl UdpLatencyHistogramSnapshot {
     }
 }
 
+#[derive(Debug, Default)]
+struct UdpNfqueueStats {
+    received: AtomicU64,
+    active_flows: AtomicU64,
+    kernel_queue_depth: AtomicU64,
+    kernel_stats_available: AtomicU64,
+    kernel_stats_read_errors: AtomicU64,
+    kernel_dropped: AtomicU64,
+    kernel_user_dropped: AtomicU64,
+    held_packets: AtomicU64,
+    held_peak: AtomicU64,
+    socket_receive_buffer_bytes: AtomicU64,
+    actor_queue_full: AtomicU64,
+    correlator_full: AtomicU64,
+    actor_queue_depth: AtomicU64,
+    actor_queued_bytes: AtomicU64,
+    actor_oldest_age_nanos: AtomicU64,
+    direct_accepted: AtomicU64,
+    proxy_copied: AtomicU64,
+    proxy_dropped: AtomicU64,
+    block: AtomicU64,
+    cancel: AtomicU64,
+    drop: AtomicU64,
+    token_mismatch: AtomicU64,
+    token_exhaustion: AtomicU64,
+    token_rollovers: AtomicU64,
+    verdict_errors: AtomicU64,
+    receipt_to_verdict_latency: Log2Histogram,
+}
+
+impl UdpNfqueueStats {
+    fn record_verdict(&self, counter: &AtomicU64, elapsed: std::time::Duration) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.receipt_to_verdict_latency.record(elapsed);
+    }
+
+    fn snapshot(&self) -> UdpNfqueueStatsSnapshot {
+        UdpNfqueueStatsSnapshot {
+            received: self.received.load(Ordering::Relaxed),
+            active_flows: self.active_flows.load(Ordering::Relaxed),
+            kernel_queue_depth: self.kernel_queue_depth.load(Ordering::Relaxed),
+            kernel_stats_available: self.kernel_stats_available.load(Ordering::Relaxed) != 0,
+            kernel_stats_read_errors: self.kernel_stats_read_errors.load(Ordering::Relaxed),
+            kernel_dropped: self.kernel_dropped.load(Ordering::Relaxed),
+            kernel_user_dropped: self.kernel_user_dropped.load(Ordering::Relaxed),
+            held_packets: self.held_packets.load(Ordering::Relaxed),
+            held_peak: self.held_peak.load(Ordering::Relaxed),
+            socket_receive_buffer_bytes: self.socket_receive_buffer_bytes.load(Ordering::Relaxed),
+            actor_queue_full: self.actor_queue_full.load(Ordering::Relaxed),
+            correlator_full: self.correlator_full.load(Ordering::Relaxed),
+            actor_queue_depth: self.actor_queue_depth.load(Ordering::Relaxed),
+            actor_queued_bytes: self.actor_queued_bytes.load(Ordering::Relaxed),
+            actor_oldest_age_nanos: self.actor_oldest_age_nanos.load(Ordering::Relaxed),
+            direct_accepted: self.direct_accepted.load(Ordering::Relaxed),
+            proxy_copied: self.proxy_copied.load(Ordering::Relaxed),
+            proxy_dropped: self.proxy_dropped.load(Ordering::Relaxed),
+            block: self.block.load(Ordering::Relaxed),
+            cancel: self.cancel.load(Ordering::Relaxed),
+            drop: self.drop.load(Ordering::Relaxed),
+            token_mismatch: self.token_mismatch.load(Ordering::Relaxed),
+            token_exhaustion: self.token_exhaustion.load(Ordering::Relaxed),
+            token_rollovers: self.token_rollovers.load(Ordering::Relaxed),
+            verdict_errors: self.verdict_errors.load(Ordering::Relaxed),
+            receipt_to_verdict_latency: self.receipt_to_verdict_latency.snapshot(),
+        }
+    }
+}
+
+/// Immutable snapshot of the fixed NFQUEUE UDP metrics schema.
+#[derive(Debug, Clone)]
+pub struct UdpNfqueueStatsSnapshot {
+    pub received: u64,
+    pub active_flows: u64,
+    pub kernel_queue_depth: u64,
+    pub kernel_stats_available: bool,
+    pub kernel_stats_read_errors: u64,
+    pub kernel_dropped: u64,
+    pub kernel_user_dropped: u64,
+    pub held_packets: u64,
+    pub held_peak: u64,
+    pub socket_receive_buffer_bytes: u64,
+    pub actor_queue_full: u64,
+    pub correlator_full: u64,
+    pub actor_queue_depth: u64,
+    pub actor_queued_bytes: u64,
+    pub actor_oldest_age_nanos: u64,
+    pub direct_accepted: u64,
+    pub proxy_copied: u64,
+    pub proxy_dropped: u64,
+    pub block: u64,
+    pub cancel: u64,
+    pub drop: u64,
+    pub token_mismatch: u64,
+    pub token_exhaustion: u64,
+    pub token_rollovers: u64,
+    pub verdict_errors: u64,
+    pub receipt_to_verdict_latency: UdpLatencyHistogramSnapshot,
+}
+
 /// Fixed, allocation-free UDP pipeline metrics for the current control-plane
 /// path. The schema is intentionally stable while each recorder is wired to
 /// its corresponding production event.
@@ -173,6 +272,7 @@ struct UdpStats {
     warm_attempts: AtomicU64,
     warm_successes: AtomicU64,
     warm_failures: AtomicU64,
+    nfqueue: UdpNfqueueStats,
 }
 
 /// Immutable snapshot of the fixed UDP metrics schema exposed by `/stats`.
@@ -201,6 +301,7 @@ pub struct UdpStatsSnapshot {
     pub warm_attempts: u64,
     pub warm_successes: u64,
     pub warm_failures: u64,
+    pub nfqueue: UdpNfqueueStatsSnapshot,
 }
 
 impl UdpStats {
@@ -229,6 +330,7 @@ impl UdpStats {
             warm_attempts: self.warm_attempts.load(Ordering::Relaxed),
             warm_successes: self.warm_successes.load(Ordering::Relaxed),
             warm_failures: self.warm_failures.load(Ordering::Relaxed),
+            nfqueue: self.nfqueue.snapshot(),
         }
     }
 }
@@ -262,11 +364,13 @@ pub struct StatsManager {
 pub enum WarmReason {
     /// Startup bare-TCP preconnect deposit.
     Preconnect,
-    /// A health probe observed the node warm (probes never warm cold
-    /// nodes — they only reuse existing warm state).
+    /// A health probe reused an already-warm generation resource. Throwaway
+    /// probe warm-up is closed after measurement and is never attributed.
     Health,
     /// The UDP warm coordinator established the session/client.
     Udp,
+    /// The node is the configured leaf of at least one Selector group.
+    Selector,
 }
 
 impl WarmReason {
@@ -275,6 +379,7 @@ impl WarmReason {
             WarmReason::Preconnect => 1,
             WarmReason::Health => 1 << 1,
             WarmReason::Udp => 1 << 2,
+            WarmReason::Selector => 1 << 3,
         }
     }
 }
@@ -286,11 +391,33 @@ pub struct WarmSnapshot {
     pub preconnect_nodes: u64,
     pub health_nodes: u64,
     pub udp_nodes: u64,
+    pub selector_nodes: u64,
     pub traffic_nodes: u64,
     pub anytls_sessions: u64,
+    pub vless_sessions: u64,
     pub tuic_clients: u64,
     pub juicity_clients: u64,
     pub hysteria2_clients: u64,
+}
+
+impl WarmSnapshot {
+    fn add_protocol_counts(
+        &mut self,
+        protocol: honk_config::types::NodeProtocol,
+        counts: honk_outbound::runtime::WarmCounts,
+    ) {
+        use honk_config::types::NodeProtocol;
+        match protocol {
+            NodeProtocol::AnyTLS => self.anytls_sessions += counts.sessions as u64,
+            NodeProtocol::VLess => self.vless_sessions += counts.sessions as u64,
+            NodeProtocol::Tuic => self.tuic_clients += counts.clients.unwrap_or(0) as u64,
+            NodeProtocol::Juicity => self.juicity_clients += counts.clients.unwrap_or(0) as u64,
+            NodeProtocol::Hysteria2 => {
+                self.hysteria2_clients += counts.clients.unwrap_or(0) as u64;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl StatsManager {
@@ -310,6 +437,14 @@ impl StatsManager {
             .fetch_or(reason.bit(), Ordering::Relaxed);
     }
 
+    /// Remove one attribution without disturbing other owners of the same
+    /// live resource. Zero-valued entries are pruned by the next snapshot.
+    pub fn clear_warm(&self, node: uuid::Uuid, reason: WarmReason) {
+        if let Some(mark) = self.warm_marks.get(&node) {
+            mark.fetch_and(!reason.bit(), Ordering::Relaxed);
+        }
+    }
+
     /// Current warm-resource gauges: warm nodes counted per reason (an
     /// unmarked warm node counts as traffic-warmed) plus retained
     /// sessions/clients per session protocol. Marks of nodes that went
@@ -319,20 +454,11 @@ impl StatsManager {
         generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
         pool: &crate::pool::ConnectionPool,
     ) -> WarmSnapshot {
-        use honk_config::types::NodeProtocol;
         let mut snap = WarmSnapshot::default();
         let mut warm_ids = std::collections::HashSet::new();
         for runtime in generation.values() {
             let counts = runtime.warm_counts();
-            match runtime.node.protocol {
-                NodeProtocol::AnyTLS => snap.anytls_sessions += counts.sessions as u64,
-                NodeProtocol::Tuic => snap.tuic_clients += counts.clients.unwrap_or(0) as u64,
-                NodeProtocol::Juicity => snap.juicity_clients += counts.clients.unwrap_or(0) as u64,
-                NodeProtocol::Hysteria2 => {
-                    snap.hysteria2_clients += counts.clients.unwrap_or(0) as u64
-                }
-                _ => {}
-            }
+            snap.add_protocol_counts(runtime.node.protocol, counts);
             let bare =
                 pool.has_live_bare_entry(&format!("{}:{}", runtime.node.host(), runtime.node.port));
             // An unknown QUIC client count (map locked by an in-flight
@@ -361,6 +487,9 @@ impl StatsManager {
             if marks & WarmReason::Udp.bit() != 0 {
                 snap.udp_nodes += 1;
             }
+            if marks & WarmReason::Selector.bit() != 0 {
+                snap.selector_nodes += 1;
+            }
         }
         self.warm_marks.retain(|id, _| warm_ids.contains(id));
         snap
@@ -368,19 +497,26 @@ impl StatsManager {
 
     /// Record a new connection on an outbound.
     pub fn record_connection(&self, outbound: &str) {
+        if let Some(tracker) = self.trackers.get(outbound) {
+            tracker.increment_connections();
+            return;
+        }
         self.trackers
-            .entry(outbound.to_string())
+            .entry(outbound.to_owned())
             .or_default()
             .increment_connections();
     }
 
     /// Track one connection with an exactly-once active counter balance.
     pub fn track_connection(self: &Arc<Self>, outbound: &str) -> ActiveConnectionGuard {
-        let tracker = self
-            .trackers
-            .entry(outbound.to_string())
-            .or_default()
-            .clone();
+        let tracker = if let Some(tracker) = self.trackers.get(outbound) {
+            tracker.clone()
+        } else {
+            self.trackers
+                .entry(outbound.to_owned())
+                .or_default()
+                .clone()
+        };
         tracker.increment_connections();
         ActiveConnectionGuard { tracker }
     }
@@ -524,6 +660,188 @@ impl StatsManager {
     pub fn record_udp_slow_permit_closed(&self) {
         self.udp.slow_permit_closed.fetch_add(1, Ordering::Relaxed);
     }
+    #[cfg(feature = "ebpf")]
+    pub fn update_udp_nfqueue_local_stats(&self, stats: honk_nfqueue::QueueLocalStats) {
+        self.udp
+            .nfqueue
+            .held_packets
+            .store(stats.held_packets as u64, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .held_peak
+            .store(stats.held_peak as u64, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .socket_receive_buffer_bytes
+            .store(stats.socket_receive_buffer_bytes as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub fn update_udp_nfqueue_service_stats(&self, stats: honk_nfqueue::QueueStats) {
+        self.udp
+            .nfqueue
+            .kernel_stats_available
+            .store(1, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .kernel_queue_depth
+            .store(stats.kernel_queue_depth, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .kernel_dropped
+            .store(stats.kernel_dropped, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .kernel_user_dropped
+            .store(stats.kernel_user_dropped, Ordering::Relaxed);
+        self.update_udp_nfqueue_local_stats(honk_nfqueue::QueueLocalStats {
+            held_packets: stats.held_packets,
+            held_peak: stats.held_peak,
+            socket_receive_buffer_bytes: stats.socket_receive_buffer_bytes,
+        });
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub fn record_udp_nfqueue_service_stats_error(&self) {
+        self.udp
+            .nfqueue
+            .kernel_stats_available
+            .store(0, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .kernel_stats_read_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub fn update_udp_nfqueue_actor_queue(
+        &self,
+        depth: usize,
+        queued_bytes: usize,
+        oldest_age: std::time::Duration,
+    ) {
+        self.udp
+            .nfqueue
+            .actor_queue_depth
+            .store(depth as u64, Ordering::Relaxed);
+        self.udp
+            .nfqueue
+            .actor_queued_bytes
+            .store(queued_bytes as u64, Ordering::Relaxed);
+        self.udp.nfqueue.actor_oldest_age_nanos.store(
+            oldest_age.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub fn record_udp_nfqueue_actor_queue_full(&self) {
+        self.udp
+            .nfqueue
+            .actor_queue_full
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub fn record_udp_nfqueue_correlator_full(&self) {
+        self.udp
+            .nfqueue
+            .correlator_full
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one packet delivered by the NFQUEUE listener.
+    pub fn record_udp_nfqueue_received(&self) {
+        self.udp.nfqueue.received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Add one flow owned by the pending-verdict correlator.
+    pub fn increment_udp_nfqueue_active_flows(&self) {
+        self.udp
+            .nfqueue
+            .active_flows
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Remove one flow from the pending-verdict correlator.
+    pub fn decrement_udp_nfqueue_active_flows(&self) {
+        let _ = self.udp.nfqueue.active_flows.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |active| Some(active.saturating_sub(1)),
+        );
+    }
+
+    /// Record a successful direct accept and its receipt-to-verdict latency.
+    pub fn record_udp_nfqueue_direct_accepted(&self, elapsed: std::time::Duration) {
+        self.udp
+            .nfqueue
+            .record_verdict(&self.udp.nfqueue.direct_accepted, elapsed);
+    }
+
+    /// Record one NFQUEUE payload transferred to the canonical UDP pool.
+    pub fn record_udp_nfqueue_proxy_copied(&self) {
+        self.udp
+            .nfqueue
+            .proxy_copied
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a successful original-skb drop and its receipt-to-verdict latency.
+    pub fn record_udp_nfqueue_proxy_dropped(&self, elapsed: std::time::Duration) {
+        self.udp
+            .nfqueue
+            .record_verdict(&self.udp.nfqueue.proxy_dropped, elapsed);
+    }
+
+    /// Record a successful policy-block drop verdict.
+    pub fn record_udp_nfqueue_block(&self, elapsed: std::time::Duration) {
+        self.udp
+            .nfqueue
+            .record_verdict(&self.udp.nfqueue.block, elapsed);
+    }
+
+    /// Record a successful cancellation drop verdict.
+    pub fn record_udp_nfqueue_cancel(&self, elapsed: std::time::Duration) {
+        self.udp
+            .nfqueue
+            .record_verdict(&self.udp.nfqueue.cancel, elapsed);
+    }
+
+    pub fn record_udp_nfqueue_token_rollover(&self) {
+        self.udp
+            .nfqueue
+            .token_rollovers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record another successful fail-closed drop verdict.
+    pub fn record_udp_nfqueue_drop(&self, elapsed: std::time::Duration) {
+        self.udp
+            .nfqueue
+            .record_verdict(&self.udp.nfqueue.drop, elapsed);
+    }
+
+    pub fn record_udp_nfqueue_token_mismatch(&self) {
+        self.udp
+            .nfqueue
+            .token_mismatch
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_udp_nfqueue_token_exhaustion(&self) {
+        self.udp
+            .nfqueue
+            .token_exhaustion
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_udp_nfqueue_verdict_error(&self) {
+        self.udp
+            .nfqueue
+            .verdict_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     /// Record a closed connection on an outbound.
     pub fn record_close(&self, outbound: &str) {
@@ -534,16 +852,24 @@ impl StatsManager {
 
     /// Record bytes transferred through an outbound.
     pub fn record_bytes(&self, outbound: &str, tx: u64, rx: u64) {
+        if let Some(tracker) = self.trackers.get(outbound) {
+            tracker.add_bytes(tx, rx);
+            return;
+        }
         self.trackers
-            .entry(outbound.to_string())
+            .entry(outbound.to_owned())
             .or_default()
             .add_bytes(tx, rx);
     }
 
     /// Record an error on an outbound.
     pub fn record_error(&self, outbound: &str) {
+        if let Some(tracker) = self.trackers.get(outbound) {
+            tracker.increment_errors();
+            return;
+        }
         self.trackers
-            .entry(outbound.to_string())
+            .entry(outbound.to_owned())
             .or_default()
             .increment_errors();
     }
@@ -615,6 +941,28 @@ mod tests {
     }
 
     #[test]
+    fn warmed_stats_methods_reuse_one_tracker() {
+        let manager = Arc::new(StatsManager::new());
+        manager.record_connection("proxy");
+        let guard = manager.track_connection("proxy");
+        manager.record_bytes("proxy", 100, 200);
+        manager.record_error("proxy");
+
+        assert_eq!(manager.trackers.len(), 1);
+        let snapshot = manager.snapshot();
+        let tracker = snapshot.get("proxy").unwrap();
+        assert_eq!(tracker.total_conns, 2);
+        assert_eq!(tracker.active_conns, 2);
+        assert_eq!(tracker.tx_bytes, 100);
+        assert_eq!(tracker.rx_bytes, 200);
+        assert_eq!(tracker.errors, 1);
+
+        drop(guard);
+        manager.record_close("proxy");
+        assert_eq!(manager.snapshot()["proxy"].active_conns, 0);
+    }
+
+    #[test]
     fn active_connection_guard_decrements_active_exactly_once() {
         let manager = Arc::new(StatsManager::new());
         let guard = manager.track_connection("udp-test");
@@ -649,6 +997,70 @@ mod tests {
         assert_eq!(UdpLatencyHistogramSnapshot::bucket_upper_bound_ns(0), 1);
         assert_eq!(UdpLatencyHistogramSnapshot::bucket_upper_bound_ns(1), 3);
         assert_eq!(route.quantile_upper_bound_ns(0.5), Some(3));
+    }
+
+    #[test]
+    fn udp_nfqueue_counters_and_verdict_latency_are_fixed_and_aggregate() {
+        let manager = StatsManager::new();
+        manager.record_udp_nfqueue_received();
+        manager.increment_udp_nfqueue_active_flows();
+        manager.increment_udp_nfqueue_active_flows();
+        manager.decrement_udp_nfqueue_active_flows();
+        manager.record_udp_nfqueue_direct_accepted(std::time::Duration::from_nanos(1));
+        manager.record_udp_nfqueue_proxy_copied();
+        manager.record_udp_nfqueue_proxy_dropped(std::time::Duration::from_nanos(2));
+        manager.record_udp_nfqueue_block(std::time::Duration::from_nanos(4));
+        manager.record_udp_nfqueue_cancel(std::time::Duration::from_nanos(8));
+        manager.record_udp_nfqueue_drop(std::time::Duration::from_nanos(16));
+        manager.record_udp_nfqueue_token_mismatch();
+        manager.record_udp_nfqueue_token_exhaustion();
+        manager.record_udp_nfqueue_token_rollover();
+        manager.record_udp_nfqueue_verdict_error();
+
+        let nfqueue = manager.udp_snapshot().nfqueue;
+        assert_eq!(nfqueue.received, 1);
+        assert_eq!(nfqueue.active_flows, 1);
+        assert_eq!(nfqueue.direct_accepted, 1);
+        assert_eq!(nfqueue.proxy_copied, 1);
+        assert_eq!(nfqueue.proxy_dropped, 1);
+        assert_eq!(nfqueue.block, 1);
+        assert_eq!(nfqueue.cancel, 1);
+        assert_eq!(nfqueue.drop, 1);
+        assert_eq!(nfqueue.token_mismatch, 1);
+        assert_eq!(nfqueue.token_exhaustion, 1);
+        assert_eq!(nfqueue.token_rollovers, 1);
+        assert_eq!(nfqueue.kernel_queue_depth, 0);
+        assert_eq!(nfqueue.kernel_dropped, 0);
+        assert_eq!(nfqueue.kernel_user_dropped, 0);
+        assert_eq!(nfqueue.held_packets, 0);
+        assert_eq!(nfqueue.held_peak, 0);
+        assert_eq!(nfqueue.socket_receive_buffer_bytes, 0);
+        assert_eq!(nfqueue.actor_queue_full, 0);
+        assert_eq!(nfqueue.correlator_full, 0);
+        assert_eq!(nfqueue.verdict_errors, 1);
+        assert_eq!(nfqueue.receipt_to_verdict_latency.count, 5);
+        assert_eq!(nfqueue.receipt_to_verdict_latency.sum_nanos, 31);
+    }
+
+    #[test]
+    fn config_reserved_mark_mask_matches_the_datapath() {
+        assert_eq!(
+            honk_config::routing::DATAPATH_RESERVED_MARK_MASK,
+            honk_ebpf_common::SKB_MARK_RESERVED_MASK
+        );
+    }
+
+    #[test]
+    fn warm_snapshot_routes_vless_sessions() {
+        let mut snapshot = WarmSnapshot::default();
+        snapshot.add_protocol_counts(
+            honk_config::types::NodeProtocol::VLess,
+            honk_outbound::runtime::WarmCounts {
+                sessions: 2,
+                clients: Some(0),
+            },
+        );
+        assert_eq!(snapshot.vless_sessions, 2);
     }
 
     #[tokio::test]
@@ -710,6 +1122,7 @@ mod tests {
                 self
             }
             async fn force_close(&self) {}
+            async fn release_warm(&self) {}
         }
 
         let stats = StatsManager::new();
@@ -769,5 +1182,36 @@ mod tests {
         assert_eq!(settled.udp_nodes, 1);
         assert_eq!(settled.tuic_clients, 1);
         generation.shutdown().await;
+    }
+    #[cfg(feature = "ebpf")]
+    #[test]
+    fn nfqueue_kernel_stats_failures_are_visible() {
+        let stats = StatsManager::new();
+        stats.update_udp_nfqueue_service_stats(honk_nfqueue::QueueStats {
+            kernel_queue_depth: 7,
+            kernel_dropped: 2,
+            kernel_user_dropped: 3,
+            held_packets: 4,
+            held_peak: 5,
+            socket_receive_buffer_bytes: 6,
+        });
+        let available = stats.udp_snapshot().nfqueue;
+        assert!(available.kernel_stats_available);
+        assert_eq!(available.kernel_queue_depth, 7);
+        assert_eq!(available.kernel_stats_read_errors, 0);
+
+        stats.update_udp_nfqueue_local_stats(honk_nfqueue::QueueLocalStats {
+            held_packets: 1,
+            held_peak: 6,
+            socket_receive_buffer_bytes: 8192,
+        });
+        stats.record_udp_nfqueue_service_stats_error();
+        let unavailable = stats.udp_snapshot().nfqueue;
+        assert!(!unavailable.kernel_stats_available);
+        assert_eq!(unavailable.kernel_stats_read_errors, 1);
+        assert_eq!(unavailable.kernel_queue_depth, 7);
+        assert_eq!(unavailable.held_packets, 1);
+        assert_eq!(unavailable.held_peak, 6);
+        assert_eq!(unavailable.socket_receive_buffer_bytes, 8192);
     }
 }

@@ -4,20 +4,65 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use super::cache::DnsCache;
 use super::forwarder::DnsForwarder;
-use super::policy::PolicyId;
-use crate::group::GroupManager;
-use crate::routing::Router;
 
 pub(crate) const RETIREMENT_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const MAX_RETIRED_RUNTIMES: usize = 4;
 
 mod provider;
 pub(crate) use provider::DnsServiceProvider;
-mod resources;
-pub(crate) use resources::{ProcessPersistenceHandle, RuntimeTransport};
-mod state;
+mod resources {
+    use async_trait::async_trait;
+
+    use crate::dns::upstream_pool::UpstreamPool;
+
+    #[async_trait]
+    pub(crate) trait RuntimeTransport: Send + Sync {
+        async fn close(&self);
+    }
+
+    #[async_trait]
+    impl RuntimeTransport for UpstreamPool {
+        async fn close(&self) {
+            UpstreamPool::close(self).await;
+        }
+    }
+}
+pub(crate) use resources::RuntimeTransport;
+mod state {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub(crate) struct RuntimeGeneration(u64);
+
+    impl RuntimeGeneration {
+        pub(crate) const fn new(value: u64) -> Self {
+            Self(value)
+        }
+
+        pub(crate) const fn get(self) -> u64 {
+            self.0
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[repr(u8)]
+    pub(crate) enum RuntimeState {
+        Active,
+        Draining,
+        Closing,
+        Closed,
+    }
+
+    impl RuntimeState {
+        pub(super) const fn from_raw(value: u8) -> Self {
+            match value {
+                0 => Self::Active,
+                1 => Self::Draining,
+                2 => Self::Closing,
+                _ => Self::Closed,
+            }
+        }
+    }
+}
 pub(crate) use state::{RuntimeGeneration, RuntimeState};
 #[cfg(test)]
 mod prefetch_tests;
@@ -29,15 +74,7 @@ pub(crate) use super::projection::RoutingProjectionSnapshot;
 pub(crate) struct DnsRuntimeParts {
     pub(crate) generation: RuntimeGeneration,
     pub(crate) forwarder: Arc<DnsForwarder>,
-    #[allow(dead_code)]
-    pub(crate) router: Arc<Router>,
-    #[allow(dead_code)]
-    pub(crate) group_manager: Arc<GroupManager>,
-    #[allow(dead_code)]
-    pub(crate) policy_id: PolicyId,
     pub(crate) routing_projection: Arc<RoutingProjectionSnapshot>,
-    pub(crate) cache: Arc<tokio::sync::Mutex<DnsCache>>,
-    pub(crate) persistence: Arc<ProcessPersistenceHandle>,
     /// Outbound session generation captured with this DNS snapshot. It stays
     /// available to existing leases after publication and begins graceful
     /// pool drain only when the runtime itself retires.
@@ -80,35 +117,16 @@ impl DnsRuntime {
         self.leases.load(Ordering::Acquire)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn router(&self) -> &Arc<Router> {
-        &self.parts.router
-    }
-
     pub(crate) fn forwarder(&self) -> &Arc<DnsForwarder> {
         &self.parts.forwarder
-    }
-
-    #[cfg(test)]
-    pub(crate) fn group_manager(&self) -> &Arc<GroupManager> {
-        &self.parts.group_manager
-    }
-
-    #[cfg(test)]
-    pub(crate) fn policy_id(&self) -> &PolicyId {
-        &self.parts.policy_id
     }
 
     pub(crate) fn routing_projection(&self) -> &Arc<RoutingProjectionSnapshot> {
         &self.parts.routing_projection
     }
 
-    pub(crate) fn cache(&self) -> &Arc<tokio::sync::Mutex<DnsCache>> {
-        &self.parts.cache
-    }
-
-    pub(crate) fn persistence(&self) -> &Arc<ProcessPersistenceHandle> {
-        &self.parts.persistence
+    pub(crate) fn cache(&self) -> Arc<tokio::sync::Mutex<super::cache::DnsCache>> {
+        self.parts.forwarder.cache()
     }
 
     fn acquire(runtime: &Arc<Self>) -> RuntimeLease {

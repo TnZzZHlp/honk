@@ -253,6 +253,31 @@ fn test_config_json_round_trip() {
 }
 
 #[test]
+fn test_config_json_vless_mode_and_default() {
+    let mut config = Config::default();
+    config.nodes.push(
+        Node::from_share_link("vless://uuid@example.com:443?vless_mode=mux-cool#vless").unwrap(),
+    );
+    let json = config.to_json_string().unwrap();
+    let parsed = Config::from_json_str(&json).unwrap();
+    assert_eq!(
+        parsed.nodes[0].vless_mode,
+        honk_config::node::WireMode::MuxCool
+    );
+
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    value["nodes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("vless_mode");
+    let parsed = Config::from_json_str(&value.to_string()).unwrap();
+    assert_eq!(
+        parsed.nodes[0].vless_mode,
+        honk_config::node::WireMode::Legacy
+    );
+}
+
+#[test]
 fn test_config_toml_round_trip() {
     let config = sample_config();
     let toml_str = toml::to_string_pretty(&config).unwrap();
@@ -540,4 +565,242 @@ fn test_tuic_alpn_and_congestion_params() {
     let node = Node::from_share_link("tuic://u:p@example.com:443").unwrap();
     assert_eq!(node.tuic_alpn, None);
     assert_eq!(node.tuic_congestion, None);
+}
+
+#[test]
+fn test_vless_mode_query() {
+    for (value, expected) in [
+        ("legacy", honk_config::node::WireMode::Legacy),
+        ("uot-v2", honk_config::node::WireMode::UotV2),
+        ("h2mux", honk_config::node::WireMode::H2mux),
+        ("h2mux-padded", honk_config::node::WireMode::H2muxPadded),
+        ("xudp", honk_config::node::WireMode::Xudp),
+        ("mux-cool", honk_config::node::WireMode::MuxCool),
+    ] {
+        let node = Node::from_share_link(&format!(
+            "vless://uuid@example.com:443?vless_mode={value}#node"
+        ))
+        .unwrap();
+        assert_eq!(node.vless_mode, expected);
+    }
+    let xudp =
+        Node::from_share_link("vless://uuid@example.com:443?packetEncoding=xudp#node").unwrap();
+    assert_eq!(xudp.vless_mode, honk_config::node::WireMode::Xudp);
+
+    let error =
+        Node::from_share_link("vless://uuid@example.com:443?vless_mode=smux#node").unwrap_err();
+    assert!(error.to_string().contains("unsupported wire mode"));
+}
+
+#[test]
+fn test_vless_mode_query_rejects_duplicates() {
+    let error = Node::from_share_link(
+        "vless://uuid@example.com:443?vless_mode=xudp&vless_mode=legacy#node",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicate"));
+    let error = Node::from_share_link(
+        "vless://uuid@example.com:443?vless_mode=xudp&packetEncoding=xudp#node",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicate"));
+}
+
+#[test]
+fn test_rejects_vless_mode_on_other_protocols() {
+    for query in ["vless_mode=h2mux", "packetEncoding=xudp"] {
+        let error =
+            Node::from_share_link(&format!("trojan://password@example.com:443?{query}#node"))
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("only for VLESS"),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_vless_share_link_rejects_external_mux_fields() {
+    for parameter in [
+        "smux=h2mux",
+        "udp-over-tcp=1",
+        "packet-encoding=xudp",
+        "only-tcp=1",
+        "brutal=1",
+        "packet-addr=1",
+        "xudp=1",
+        "brutal-opts=1",
+        "max-connections=2",
+    ] {
+        let error =
+            Node::from_share_link(&format!("vless://uuid@example.com:443?{parameter}#node"))
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("use vless_mode"),
+            "{parameter}: {error}"
+        );
+    }
+
+    let error =
+        Node::from_share_link("vless://uuid@example.com:443?packetEncoding=packetaddr#node")
+            .unwrap_err();
+    assert!(error.to_string().contains("expected xudp"));
+}
+
+#[test]
+fn test_vless_reality_full() {
+    let node = Node::from_share_link(
+        "vless://b831381d-6324-4d53-ad4f-8cda48b30811@reality.example.com:443?security=reality&pbk=jHkr1EmJCyQxjU0HXJlNblVdXB4Z7yODHJhgJ5lqmzc&sid=a1b2c3d4e5f60718&spx=%2F&fp=chrome&flow=xtls-rprx-vision#reality-node",
+    )
+    .unwrap();
+    assert_eq!(node.protocol, NodeProtocol::VLess);
+    assert_eq!(node.name, "reality-node");
+    // The userinfo UUID is the protocol credential.
+    assert_eq!(
+        node.password.as_deref(),
+        Some("b831381d-6324-4d53-ad4f-8cda48b30811")
+    );
+    assert!(node.tls);
+    assert_eq!(
+        node.reality_public_key.as_deref(),
+        Some("jHkr1EmJCyQxjU0HXJlNblVdXB4Z7yODHJhgJ5lqmzc")
+    );
+    assert_eq!(node.reality_short_id.as_deref(), Some("a1b2c3d4e5f60718"));
+    assert_eq!(node.reality_spider_x.as_deref(), Some("/"));
+    assert_eq!(node.flow.as_deref(), Some("xtls-rprx-vision"));
+
+    // A valid REALITY+flow node passes config validation.
+    let mut config = Config::default();
+    config.nodes.push(node);
+    config.validate().unwrap();
+}
+
+#[test]
+fn test_vless_reality_spx_default() {
+    // A missing `spx` falls back to the share-link default `/`.
+    let node = Node::from_share_link(
+        "vless://uuid@example.com:443?security=reality&pbk=jHkr1EmJCyQxjU0HXJlNblVdXB4Z7yODHJhgJ5lqmzc#n",
+    )
+    .unwrap();
+    assert!(node.tls);
+    assert_eq!(node.reality_spider_x.as_deref(), Some("/"));
+    assert!(node.reality_short_id.is_none());
+}
+
+#[test]
+fn test_vless_security_none() {
+    let node = Node::from_share_link("vless://uuid@example.com:443?security=none#n").unwrap();
+    assert!(!node.tls);
+    assert!(node.reality_public_key.is_none());
+}
+
+#[test]
+fn test_vless_no_security_keeps_tls_default() {
+    // Existing links without a `security` parameter keep the historical
+    // TLS-on default.
+    let node = Node::from_share_link("vless://uuid@example.com:443#n").unwrap();
+    assert!(node.tls);
+    assert!(node.reality_public_key.is_none());
+}
+
+#[test]
+fn test_vless_encryption_param_and_identity() {
+    let plain = Node::from_share_link("vless://uuid@example.com:443#plain").unwrap();
+    let encryption = "mlkem768x25519plus.native.1rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let encrypted = Node::from_share_link(&format!(
+        "vless://uuid@example.com:443?encryption={encryption}#encrypted"
+    ))
+    .unwrap();
+    assert_eq!(encrypted.encryption.as_deref(), Some(encryption));
+    assert_ne!(plain.id, encrypted.id);
+}
+
+#[test]
+fn test_validate_rejects_vless_encryption_with_flow() {
+    let encryption = "mlkem768x25519plus.native.1rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let node = Node::from_share_link(&format!(
+        "vless://uuid@example.com:443?security=tls&flow=xtls-rprx-vision&encryption={encryption}#encrypted-flow"
+    ))
+    .unwrap();
+    let mut config = Config::default();
+    config.nodes.push(node);
+    let error = config.validate().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("combines VLESS Encryption with flow")
+    );
+}
+
+#[test]
+fn test_vless_derive_id_differs_by_reality_public_key() {
+    let a =
+        Node::from_share_link("vless://uuid@example.com:443?security=reality&pbk=AAA#a").unwrap();
+    let b =
+        Node::from_share_link("vless://uuid@example.com:443?security=reality&pbk=BBB#b").unwrap();
+    assert_ne!(a.derive_id(), b.derive_id());
+    assert_ne!(a.id, b.id);
+}
+
+#[test]
+fn test_validate_flow_requires_tls_or_reality() {
+    let node = Node::from_share_link(
+        "vless://uuid@example.com:443?security=none&flow=xtls-rprx-vision#flow-no-tls",
+    )
+    .unwrap();
+    let mut config = Config::default();
+    config.nodes.push(node);
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn test_validate_flow_rejects_unknown_value() {
+    let node = Node::from_share_link(
+        "vless://uuid@example.com:443?flow=xtls-rprx-vision-udp443#flow-bad-value",
+    )
+    .unwrap();
+    let mut config = Config::default();
+    config.nodes.push(node);
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn test_vless_ws_transport_params() {
+    let node = Node::from_share_link(
+        "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=ws&path=%2Fvless-ws&host=cdn.example&sni=cdn.example#n",
+    )
+    .unwrap();
+    assert_eq!(node.protocol, NodeProtocol::VLess);
+    assert!(node.tls);
+    assert_eq!(node.transport, "ws");
+    assert_eq!(node.ws_path.as_deref(), Some("/vless-ws"));
+    // `host` on a ws link is the WS Host header, not the SNI.
+    assert_eq!(node.ws_host.as_deref(), Some("cdn.example"));
+    assert_eq!(node.sni.as_deref(), Some("cdn.example"));
+    assert_eq!(
+        node.password.as_deref(),
+        Some("b831381d-6324-4d53-ad4f-8cda48b30811")
+    );
+}
+
+#[test]
+fn test_vless_grpc_transport_params() {
+    let node = Node::from_share_link(
+        "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=none&type=grpc&serviceName=vless-grpc#n",
+    )
+    .unwrap();
+    assert!(!node.tls);
+    assert_eq!(node.transport, "grpc");
+    assert_eq!(node.grpc_service.as_deref(), Some("vless-grpc"));
+}
+
+#[test]
+fn test_vless_ws_host_falls_back_to_sni_without_ws() {
+    // `host` on a non-ws link keeps its SNI meaning.
+    let node = Node::from_share_link(
+        "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&host=cdn.example#n",
+    )
+    .unwrap();
+    assert_eq!(node.sni.as_deref(), Some("cdn.example"));
+    assert!(node.ws_host.is_none());
 }

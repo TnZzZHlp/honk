@@ -14,10 +14,8 @@ use super::projection::{ProjectionReplacementBenchmark, RoutingProjectionSnapsho
 use super::query::{IngressProfile, QueryContext};
 use super::routing::DnsRouter;
 use super::runtime::{
-    DnsRuntime, DnsRuntimeParts, DnsServiceProvider, ProcessPersistenceHandle, RuntimeGeneration,
-    RuntimeTransport,
+    DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RuntimeGeneration, RuntimeTransport,
 };
-use crate::group::GroupManager;
 use crate::routing::Router;
 
 pub struct CacheKeyBenchmarkInput {
@@ -110,10 +108,6 @@ pub struct RuntimeBenchmark {
 struct RuntimeShared {
     forwarder: Arc<DnsForwarder>,
     router: Arc<Router>,
-    group_manager: Arc<GroupManager>,
-    policy_id: PolicyId,
-    cache: Arc<Mutex<DnsCache>>,
-    persistence: Arc<ProcessPersistenceHandle>,
 }
 
 impl RuntimeBenchmark {
@@ -132,10 +126,6 @@ impl RuntimeBenchmark {
                 Router::new(&config.routing.rules, &config.routing.default_outbound)
                     .expect("benchmark router"),
             ),
-            group_manager: Arc::new(GroupManager::new(&config.groups, &config.nodes)),
-            policy_id: PolicyId::from_config(&config.dns).expect("benchmark policy"),
-            persistence: ProcessPersistenceHandle::new(Arc::clone(&cache)),
-            cache,
         };
         let initial = runtime(&shared, 1);
         Self {
@@ -170,6 +160,18 @@ pub fn record_observability_event() {
     crate::stats::record_dns_event(crate::stats::DnsStatEvent::CacheHit);
 }
 
+/// Validate a raw UDP query and return its derived advertised size.
+#[doc(hidden)]
+pub fn validate_udp_query_profile(raw: &[u8]) -> u16 {
+    match super::query::validate_exact_dns_query(raw)
+        .expect("benchmark query")
+        .ingress()
+    {
+        IngressProfile::Udp { advertised_size } => advertised_size,
+        _ => unreachable!("validated UDP query has a UDP ingress profile"),
+    }
+}
+
 pub fn observability_snapshot_checksum() -> u64 {
     let snapshot = crate::stats::dns::dns_snapshot();
     snapshot
@@ -182,16 +184,11 @@ fn runtime(shared: &RuntimeShared, generation: u64) -> Arc<DnsRuntime> {
     DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
         forwarder: Arc::clone(&shared.forwarder),
-        router: Arc::clone(&shared.router),
-        group_manager: Arc::clone(&shared.group_manager),
-        policy_id: shared.policy_id.clone(),
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             generation,
             Arc::clone(&shared.router),
             Default::default(),
         )),
-        cache: Arc::clone(&shared.cache),
-        persistence: Arc::clone(&shared.persistence),
         outbound_runtime: None,
         transport: Arc::new(NoopTransport),
     })

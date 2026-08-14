@@ -4,21 +4,13 @@
 
 use super::*;
 
-/// Per-group URLTest selection entry. `tag` is the member tag the group
-/// selected (a direct member's node name, or a sub-group's tag) — it is
-/// the selection's identity for hysteresis and display; `node_id` records
-/// the leaf the tag resolved to at selection time.
+/// Per-group URLTest selection entry. `tag` is the selected member tag: a
+/// direct node name or a sub-group tag. It is the selection identity used
+/// for hysteresis and display.
 #[derive(Debug, Clone)]
 pub(super) struct UrlTestEntry {
-    /// Leaf the selection resolved to when it was made. Informational —
-    /// selection identity is `tag`, so a sub-group swapping its internal
-    /// leaf keeps the parent's selection stable.
-    #[allow(dead_code)]
-    pub(super) node_id: uuid::Uuid,
     pub(super) tag: String,
     pub(super) latency: Duration,
-    #[allow(dead_code)]
-    pub(super) updated_at: Instant,
 }
 
 /// Per-group URLTest selections, one per network. The UDP selection is
@@ -50,6 +42,11 @@ impl UrlTestSelections {
 /// Used by honk-core to persist choices to cache.db.
 pub type PersistCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Callback invoked after an effective Selector choice write. The callback
+/// is deliberately argument-free: the warm coordinator re-reads the whole
+/// deduplicated selector set, which handles shared and nested selections.
+pub type SelectorChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Callback invoked when a group's selected node changes while the group
 /// has `interrupt_connections = true`. Argument is the group name;
 /// honk-core closes the group's tracked connections.
@@ -72,6 +69,9 @@ impl GroupManager {
         if let Some(ref cb) = *self.persist_callback.read() {
             cb(group_name, node_name);
         }
+        if let Some(ref cb) = *self.selector_change_callback.read() {
+            cb();
+        }
         self.maybe_interrupt(group_name);
     }
 
@@ -84,6 +84,11 @@ impl GroupManager {
     /// (group_name, node_name). Re-callable; pass `None` to remove.
     pub fn set_persist_callback(&self, cb: Option<PersistCallback>) {
         *self.persist_callback.write() = cb;
+    }
+
+    /// Install the callback that wakes Selector warm reconciliation.
+    pub fn set_selector_change_callback(&self, cb: Option<SelectorChangeCallback>) {
+        *self.selector_change_callback.write() = cb;
     }
 
     /// Install the callback invoked when a group's selected node changes
@@ -205,10 +210,8 @@ impl GroupManager {
         selections.set(
             network,
             UrlTestEntry {
-                node_id: candidate.node.id,
                 tag: candidate.tag.to_string(),
                 latency,
-                updated_at: Instant::now(),
             },
         );
         changed

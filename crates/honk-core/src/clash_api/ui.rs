@@ -95,7 +95,6 @@ pub async fn ensure_external_ui(ctx: &UiDownloadContext) -> anyhow::Result<bool>
     match std::fs::read_dir(path) {
         Ok(mut entries) => {
             if entries.next().is_some() {
-                // Already populated — nothing to do.
                 return Ok(false);
             }
         }
@@ -285,7 +284,7 @@ async fn fetch_proxied(
     let generation = ctx.runtime_registry.read().clone();
     let (runtime, guard) = match generation
         .get(&node.id)
-        .filter(|runtime| runtime.has_warm_resources())
+        .filter(|runtime| runtime.is_warm_or_stateless())
     {
         Some(runtime) => (runtime, None),
         None => {

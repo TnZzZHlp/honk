@@ -28,11 +28,10 @@ use bytes::Bytes;
 use honk_config::Config;
 use honk_config::group::GroupPolicy;
 use honk_config::node::{Group, Node};
-use honk_config::routing::{RoutingCondition, RoutingOutbound};
 use honk_config::types::NodeProtocol;
 use honk_outbound::alive::{AliveDialerSet, IpVersion, ProbeDomain};
 use honk_outbound::group::{GroupManager, SharedGroupManager};
-use honk_outbound::urltest::{urltest_group, urltest_node};
+use honk_outbound::urltest::{urltest_group, urltest_node_in_generation};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -70,7 +69,7 @@ impl Default for StreamSamplers {
     }
 }
 
-use crate::mode::{ModeState, SharedModeState};
+use crate::mode::{DatapathFlagsHandle, ModeState, SharedModeState};
 
 pub struct ClashState {
     pub config: Arc<tokio::sync::RwLock<Config>>,
@@ -89,13 +88,8 @@ pub struct ClashState {
     /// Shared clash mode + GLOBAL selection (also held by the control
     /// plane, which applies the mode override on the outbound path).
     pub mode_state: SharedModeState,
-    /// Shared eBPF backend; a mode switch rewrites the datapath's offload
-    /// flags (Rule offloads direct-routed flows, Direct offloads every
-    /// non-must/non-block flow, Global keeps only must-direct offload).
-    pub ebpf: Arc<tokio::sync::RwLock<Box<dyn crate::ebpf::EbpfBackend>>>,
-    /// The static half of the offload policy (`NO_DOMAIN_RULES` or 0),
-    /// maintained by the control plane; composed with the mode bits here.
-    pub direct_offload_static: Arc<std::sync::atomic::AtomicU32>,
+    /// Sole writer for mode/global persistence and datapath policy flags.
+    pub datapath_flags: DatapathFlagsHandle,
     /// Bearer secret from `experimental.clash_api.secret`; empty = no auth.
     pub secret: String,
     /// Shared connection pool (ready-pool hit/miss metrics in `/stats`).
@@ -354,23 +348,14 @@ async fn patch_configs(State(s): State<Arc<ClashState>>, body: Bytes) -> Respons
                 "invalid mode (expected Rule/Global/Direct)",
             );
         };
-        s.mode_state.write().mode = mode.clone();
-        if let Some(ref db) = s.cache_db {
-            db.save_clash_mode(&mode);
+        if let Err(error) = s.datapath_flags.set_mode(&mode).await {
+            tracing::error!(%error, mode = %mode, "failed to update clash mode");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to update clash mode",
+            );
         }
-        // A failed write leaves the datapath out of sync with the mode: in
-        // Global the kernel would keep offloading flows past the mode
-        // override, so log at error level (the userspace mode still applies
-        // to every flow that does reach the control plane).  Established
-        // flows keep the offload decision they were created with — the new
-        // policy binds at flow creation only.
-        let flags = s.mode_state.read().direct_offload_mode_bits()
-            | s.direct_offload_static
-                .load(std::sync::atomic::Ordering::Relaxed);
-        if let Err(error) = s.ebpf.write().await.set_datapath_flags(flags) {
-            tracing::error!(%error, mode = %mode, "failed to update eBPF datapath offload flags");
-        }
-        tracing::info!("clash mode updated: {}", mode);
+        tracing::info!(%mode, "clash mode updated");
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -584,9 +569,16 @@ async fn put_proxy(
         if !valid {
             return error_response(StatusCode::BAD_REQUEST, "unknown proxy name");
         }
-        s.mode_state.write().global_selection = body.name.clone();
-        if let Some(ref db) = s.cache_db {
-            db.save_selector_choice("GLOBAL", &body.name);
+        if let Err(error) = s
+            .datapath_flags
+            .set_global_selection(body.name.clone())
+            .await
+        {
+            tracing::error!(%error, selection = %body.name, "failed to update GLOBAL selection");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to update GLOBAL selection",
+            );
         }
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -631,7 +623,7 @@ struct DelayQuery {
 
 impl DelayQuery {
     fn timeout(&self) -> Duration {
-        // Zero means "use the urltest default" (urltest_node normalizes).
+        // Zero means "use the urltest default" (the measurement normalizes it).
         self.timeout
             .map(Duration::from_millis)
             .unwrap_or(Duration::ZERO)
@@ -662,18 +654,17 @@ async fn get_proxy_delay(
             );
         };
         let tcp = entry.tcp.clone();
+        let warmable = entry.warmable.clone();
         let generation = s.runtime_registry.read().clone();
-        let (runtime, guard) = match generation.get(&node.id) {
-            Some(runtime) => (runtime, None),
-            None => {
-                let guard = honk_outbound::runtime::NodeRuntime::ephemeral_guarded(&node);
-                (guard.runtime(), Some(guard))
-            }
-        };
-        let measured = urltest_node(&runtime, tcp.as_ref(), &query.url, query.timeout()).await;
-        if let Some(guard) = guard {
-            guard.close().await;
-        }
+        let measured = urltest_node_in_generation(
+            &generation,
+            &node,
+            tcp.as_ref(),
+            warmable.as_deref(),
+            &query.url,
+            query.timeout(),
+        )
+        .await;
         return match measured {
             Ok(latency) => {
                 s.alive_set
@@ -694,8 +685,6 @@ async fn get_proxy_delay(
         };
     }
 
-    // Group: measure the flattened members (sub-groups measured through
-    // their representative leaf), report the current selection's delay.
     if config.groups.iter().any(|g| g.name == name) {
         let members = {
             let gm = s.group_manager.read();
@@ -797,142 +786,21 @@ async fn get_group_delay(
     Json(serde_json::Value::Object(delays)).into_response()
 }
 
-/// Map a single routing condition entry to a Clash rule object.
-fn condition_to_rule_entry(
-    condition: &RoutingCondition,
-    proxy_tag: &str,
-) -> Vec<serde_json::Value> {
-    let mut entries = Vec::new();
-
-    for domain in &condition.domain {
-        entries.push(serde_json::json!({
-            "type": "domain",
-            "payload": domain,
-            "proxy": proxy_tag,
-        }));
-    }
-    for suffix in &condition.domain_suffix {
-        entries.push(serde_json::json!({
-            "type": "domain-suffix",
-            "payload": suffix,
-            "proxy": proxy_tag,
-        }));
-    }
-    for keyword in &condition.domain_keyword {
-        entries.push(serde_json::json!({
-            "type": "domain-keyword",
-            "payload": keyword,
-            "proxy": proxy_tag,
-        }));
-    }
-    for regex in &condition.domain_regex {
-        entries.push(serde_json::json!({
-            "type": "domain-regex",
-            "payload": regex,
-            "proxy": proxy_tag,
-        }));
-    }
-    for ip in &condition.ip {
-        entries.push(serde_json::json!({
-            "type": "ip-cidr",
-            "payload": ip,
-            "proxy": proxy_tag,
-        }));
-    }
-    for src_ip in &condition.source_ip {
-        entries.push(serde_json::json!({
-            "type": "src-ip-cidr",
-            "payload": src_ip,
-            "proxy": proxy_tag,
-        }));
-    }
-    for port in &condition.port {
-        entries.push(serde_json::json!({
-            "type": "dst-port",
-            "payload": port,
-            "proxy": proxy_tag,
-        }));
-    }
-    for src_port in &condition.source_port {
-        entries.push(serde_json::json!({
-            "type": "src-port",
-            "payload": src_port,
-            "proxy": proxy_tag,
-        }));
-    }
-    for proto in &condition.protocol {
-        entries.push(serde_json::json!({
-            "type": "protocol",
-            "payload": proto,
-            "proxy": proxy_tag,
-        }));
-    }
-    for process in &condition.process_name {
-        entries.push(serde_json::json!({
-            "type": "process-name",
-            "payload": process,
-            "proxy": proxy_tag,
-        }));
-    }
-    for mac in &condition.mac {
-        entries.push(serde_json::json!({
-            "type": "src-mac",
-            "payload": mac,
-            "proxy": proxy_tag,
-        }));
-    }
-    for geo_ip in &condition.geo_ip {
-        entries.push(serde_json::json!({
-            "type": "geoip",
-            "payload": geo_ip,
-            "proxy": proxy_tag,
-        }));
-    }
-    for geosite in &condition.geosite {
-        entries.push(serde_json::json!({
-            "type": "geosite",
-            "payload": geosite,
-            "proxy": proxy_tag,
-        }));
-    }
-    for ip_ver in &condition.ip_version {
-        entries.push(serde_json::json!({
-            "type": "ip-version",
-            "payload": ip_ver,
-            "proxy": proxy_tag,
-        }));
-    }
-    for dscp in &condition.dscp {
-        entries.push(serde_json::json!({
-            "type": "dscp",
-            "payload": dscp,
-            "proxy": proxy_tag,
-        }));
-    }
-
-    entries
-}
-
-/// Extract the proxy tag name from a RoutingOutbound.
-fn outbound_tag(outbound: &RoutingOutbound) -> String {
-    match outbound {
-        RoutingOutbound::Simple(name) => name.clone(),
-        RoutingOutbound::Complex { outbounds, .. } => outbounds
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unknown".into()),
-    }
-}
-
 async fn get_rules(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value> {
     let config = s.config.read().await;
-    let mut rules: Vec<serde_json::Value> = Vec::new();
-
-    for rule in &config.routing.rules {
-        let proxy_tag = outbound_tag(&rule.outbound);
-        let entries = condition_to_rule_entry(&rule.condition, &proxy_tag);
-        rules.extend(entries);
-    }
+    let rules = config
+        .routing
+        .rules
+        .iter()
+        .map(|rule| {
+            let display = config.routing.clash_rule_display(rule);
+            serde_json::json!({
+                "type": display.rule_type(),
+                "payload": display.payload(),
+                "proxy": rule.outbound.as_str(),
+            })
+        })
+        .collect::<Vec<_>>();
 
     Json(serde_json::json!({"rules": rules}))
 }
@@ -983,10 +851,12 @@ async fn get_outbound_stats(State(s): State<Arc<ClashState>>) -> Json<serde_json
                 "preconnect": warm.preconnect_nodes,
                 "health": warm.health_nodes,
                 "udp": warm.udp_nodes,
+                "selector": warm.selector_nodes,
                 "traffic": warm.traffic_nodes,
             },
             "sessions": {
                 "anytls": warm.anytls_sessions,
+                "vless": warm.vless_sessions,
                 "tuic": warm.tuic_clients,
                 "juicity": warm.juicity_clients,
                 "hysteria2": warm.hysteria2_clients,
@@ -1031,6 +901,34 @@ async fn get_outbound_stats(State(s): State<Arc<ClashState>>) -> Json<serde_json
                 "attempts": udp.warm_attempts,
                 "successes": udp.warm_successes,
                 "failures": udp.warm_failures,
+            },
+            "nfqueue": {
+                "received": udp.nfqueue.received,
+                "activeFlows": udp.nfqueue.active_flows,
+                "kernelQueueDepth": udp.nfqueue.kernel_queue_depth,
+                "kernelStatsAvailable": udp.nfqueue.kernel_stats_available,
+                "kernelStatsReadErrors": udp.nfqueue.kernel_stats_read_errors,
+                "kernelDropped": udp.nfqueue.kernel_dropped,
+                "kernelUserDropped": udp.nfqueue.kernel_user_dropped,
+                "heldPackets": udp.nfqueue.held_packets,
+                "heldPeak": udp.nfqueue.held_peak,
+                "socketReceiveBufferBytes": udp.nfqueue.socket_receive_buffer_bytes,
+                "actorQueueFull": udp.nfqueue.actor_queue_full,
+                "correlatorFull": udp.nfqueue.correlator_full,
+                "actorQueueDepth": udp.nfqueue.actor_queue_depth,
+                "actorQueuedBytes": udp.nfqueue.actor_queued_bytes,
+                "actorOldestAgeNanos": udp.nfqueue.actor_oldest_age_nanos,
+                "directAccepted": udp.nfqueue.direct_accepted,
+                "proxyCopied": udp.nfqueue.proxy_copied,
+                "proxyDropped": udp.nfqueue.proxy_dropped,
+                "block": udp.nfqueue.block,
+                "cancel": udp.nfqueue.cancel,
+                "drop": udp.nfqueue.drop,
+                "tokenMismatch": udp.nfqueue.token_mismatch,
+                "tokenExhaustion": udp.nfqueue.token_exhaustion,
+                "tokenRollovers": udp.nfqueue.token_rollovers,
+                "verdictErrors": udp.nfqueue.verdict_errors,
+                "receiptToVerdict": udp_histogram_json(&udp.nfqueue.receipt_to_verdict_latency),
             },
         },
     }))
@@ -1240,13 +1138,13 @@ fn spawn_connection_sampler(
 
 async fn delete_connections(State(s): State<Arc<ClashState>>) -> StatusCode {
     for snap in s.connection_tracker.snapshot() {
-        s.connection_tracker.close_connection(&snap.id);
+        s.connection_tracker.remove(&snap.id);
     }
     StatusCode::NO_CONTENT
 }
 
 async fn delete_connection(State(s): State<Arc<ClashState>>, Path(id): Path<String>) -> StatusCode {
-    s.connection_tracker.close_connection(&id);
+    s.connection_tracker.remove(&id);
     StatusCode::NO_CONTENT
 }
 
@@ -1462,8 +1360,6 @@ async fn logs_ws(mut socket: WebSocket, mut subscription: logs::LogSubscription)
                     break;
                 }
             }
-            // Lagging subscribers skip ahead; a closed channel (shutdown)
-            // ends the stream.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
@@ -1491,7 +1387,6 @@ fn logs_chunk_stream(
                     );
                     return Some((Ok(Bytes::from(line)), subscription));
                 }
-                // Lagging subscribers skip ahead; a closed channel ends it.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }

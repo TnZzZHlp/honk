@@ -95,13 +95,17 @@ impl DnsService {
                         lease
                             .runtime()
                             .forwarder()
-                            .resolve_with_context_and_profile(raw_query, original_dst, ingress),
+                            .resolve_strict_with_context_and_profile(
+                                raw_query,
+                                original_dst,
+                                ingress,
+                            ),
                     )
                     .await?
             }
             DnsServiceBackend::Standalone(forwarder) => {
                 operation
-                    .run(forwarder.resolve_with_context_and_profile(
+                    .run(forwarder.resolve_strict_with_context_and_profile(
                         raw_query,
                         original_dst,
                         ingress,
@@ -148,9 +152,7 @@ impl DnsService {
 
     pub fn cache(&self) -> Arc<Mutex<DnsCache>> {
         match self.backend.as_ref() {
-            DnsServiceBackend::Runtime(provider) => {
-                Arc::clone(provider.acquire().runtime().cache())
-            }
+            DnsServiceBackend::Runtime(provider) => provider.acquire().runtime().cache(),
             DnsServiceBackend::Standalone(forwarder) => forwarder.cache(),
         }
     }

@@ -1,32 +1,30 @@
 use super::*;
-use crate::dns::wire::extract_ips_from_dns_response;
+use crate::dns::query::{ValidatedDnsQuery, validate_exact_dns_query};
 
-#[cfg(target_os = "linux")]
-const IPV6_TRANSPARENT_OPT: libc::c_int = libc::IPV6_TRANSPARENT;
-#[cfg(target_os = "linux")]
-const IPV6_RECVORIGDSTADDR_OPT: libc::c_int = 74;
 #[cfg(target_os = "linux")]
 const IPV6_ORIGDSTADDR_OPT: libc::c_int = 74;
 #[cfg(target_os = "linux")]
-const IP6T_SO_ORIGINAL_DST_OPT: libc::c_int = 80;
+fn set_ip_transparent(socket: &Socket, is_v6: bool) -> io::Result<()> {
+    if is_v6 {
+        socket.set_ip_transparent_v6(true)
+    } else {
+        socket.set_ip_transparent_v4(true)
+    }
+}
 
 /// Bind the transparent TCP TPROXY listener.
 ///
-/// Go dae alignment ("listen and serve in dae netns", cmd/run.go:367): in
-/// real eBPF mode the socket is created, configured and bound inside daens
-/// via a scoped `crate::with_daens_netns` switch.  A socket is pinned to the
-/// netns it was created in, so afterwards any (host-netns) worker thread may
-/// accept on it; connection handling and upstream dialing run in the host
-/// netns, while replies to the client are written back on the daens-resident
-/// socket so the kernel routes them via dae0peer → host dae0_ingress
-/// (REDIRECT_TRACK rewrite) to the LAN.  In mock mode there is no daens and
-/// the listener is bound in the current (host) netns.
+/// Real mode creates and configures the socket inside daens. Mock mode binds
+/// an ordinary host-netns listener so the process remains runnable without
+/// `CAP_NET_ADMIN`; no datapath can deliver transparent traffic in that mode.
 pub(super) fn bind_tproxy_tcp(addr: SocketAddr, _mark: u32) -> anyhow::Result<TcpListener> {
     #[cfg(target_os = "linux")]
     if daens_netns_exists() {
-        return crate::with_daens_netns("bind TPROXY TCP listener", || build_tproxy_tcp(addr));
+        return crate::with_daens_netns("bind TPROXY TCP listener", || {
+            build_tproxy_tcp(addr, true)
+        });
     }
-    build_tproxy_tcp(addr)
+    build_tproxy_tcp(addr, false)
 }
 
 /// Whether the daens namespace is fully set up (FD-owned namespace +
@@ -38,7 +36,7 @@ fn daens_netns_exists() -> bool {
     crate::DAENS_READY.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn build_tproxy_tcp(addr: SocketAddr) -> anyhow::Result<TcpListener> {
+fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> anyhow::Result<TcpListener> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -54,45 +52,13 @@ fn build_tproxy_tcp(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     }
 
     #[cfg(target_os = "linux")]
-    unsafe {
-        let fd = socket.as_raw_fd();
-        let one: libc::c_int = 1;
-        if addr.is_ipv4() {
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IP,
-                libc::IP_TRANSPARENT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IP_TRANSPARENT): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-        } else {
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IPV6,
-                IPV6_TRANSPARENT_OPT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IPV6_TRANSPARENT): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-        }
+    if transparent {
+        set_ip_transparent(&socket, addr.is_ipv6())?;
+        // Accepted sockets inherit the listener mark; the accept loop clears it.
+        set_so_mark(&socket, honk_ebpf_common::DAE_BYPASS_MARK)?;
     }
-
-    // Same identification mark as the UDP listeners: established-flow TCP
-    // probes must not mistake the TPROXY listener for a local service.
-    // Accepted sockets inherit the mark; the accept loop clears it.
-    #[cfg(target_os = "linux")]
-    set_so_mark(socket.as_raw_fd(), honk_ebpf_common::DAE_BYPASS_MARK)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = transparent;
 
     socket.bind(&addr.into())?;
     socket.listen(128)?;
@@ -100,9 +66,12 @@ fn build_tproxy_tcp(addr: SocketAddr) -> anyhow::Result<TcpListener> {
     Ok(TcpListener::from_std(socket.into())?)
 }
 
-/// Clear the packet mark on a socket so that locally generated replies are
-/// routed through the ordinary routing table, not the TPROXY policy route.
-pub(super) fn set_so_mark_zero(fd: RawFd) -> io::Result<()> {
+/// Clear the inherited bypass mark on an accepted transparent socket.
+pub(super) fn set_so_mark_zero(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if !daens_netns_exists() {
+        return Ok(());
+    }
     set_so_mark(fd, 0)
 }
 
@@ -111,52 +80,35 @@ pub(super) fn set_so_mark_zero(fd: RawFd) -> io::Result<()> {
 /// `PARAM.dae_socket_mark`) recognizes them as proxy-engine sockets instead
 /// of misreading them as local services to pass through.
 #[cfg(target_os = "linux")]
-pub(super) fn set_so_mark(fd: RawFd, mark: u32) -> io::Result<()> {
-    unsafe {
-        let mark: libc::c_uint = mark;
-        let ret = libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_MARK,
-            &mark as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&mark) as libc::socklen_t,
-        );
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+pub(super) fn set_so_mark(fd: &impl std::os::fd::AsFd, mark: u32) -> io::Result<()> {
+    nix::sys::socket::setsockopt(fd, nix::sys::socket::sockopt::Mark, &mark)
+        .map_err(io::Error::from)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn set_so_mark(_fd: RawFd, _mark: u32) -> io::Result<()> {
+pub(super) fn set_so_mark(_fd: &impl std::os::fd::AsFd, _mark: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Bind the transparent UDP TPROXY socket.
+/// Bind a group of UDP TPROXY sockets.
 ///
-/// Bound inside daens like the TCP listener (scoped `with_daens_netns`
-/// switch; falls back to the current netns in mock mode) so the daens-side
-/// TC/sk_lookup programs deliver datagrams to it in its own namespace.
-/// Replies to clients are sent through dedicated daens-resident reply
-/// sockets (see `new_udp_reply_socket` / the cached DNS reply sockets
-/// below), not through this listener socket.
-/// Bind `count` transparent UDP listeners on the same address. The eBPF
-/// programs hash each UDP flow's tuple into one of the sockets; SO_REUSEPORT
-/// keeps the normal lookup path working (and hashing) too. Each gets its own
-/// receive loop, so flows drain in parallel across runtime workers.
+/// Real mode configures transparent daens sockets. Mock mode uses ordinary
+/// host-netns sockets, retaining packet-info only for local provenance tests.
 pub(super) fn bind_tproxy_udp_listeners(
     addr: SocketAddr,
     count: usize,
 ) -> anyhow::Result<Vec<UdpSocket>> {
-    let build = |addr: SocketAddr| -> anyhow::Result<UdpSocket> { build_tproxy_udp(addr, true) };
     #[cfg(target_os = "linux")]
     if daens_netns_exists() {
         return crate::with_daens_netns("bind TPROXY UDP listener group", || {
-            (0..count).map(|_| build(addr)).collect()
+            (0..count)
+                .map(|_| build_tproxy_udp(addr, true, true))
+                .collect()
         });
     }
-    (0..count).map(|_| build(addr)).collect()
+    (0..count)
+        .map(|_| build_tproxy_udp(addr, true, false))
+        .collect()
 }
 
 pub(super) fn new_udp_listener_socket(domain: Domain, reuse_port: bool) -> io::Result<Socket> {
@@ -174,7 +126,11 @@ pub(super) fn new_udp_listener_socket(domain: Domain, reuse_port: bool) -> io::R
     Ok(socket)
 }
 
-fn build_tproxy_udp(addr: SocketAddr, reuse_port: bool) -> anyhow::Result<UdpSocket> {
+fn build_tproxy_udp(
+    addr: SocketAddr,
+    reuse_port: bool,
+    transparent: bool,
+) -> anyhow::Result<UdpSocket> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -190,102 +146,40 @@ fn build_tproxy_udp(addr: SocketAddr, reuse_port: bool) -> anyhow::Result<UdpSoc
     let _ = socket.set_recv_buffer_size(8 << 20);
 
     #[cfg(target_os = "linux")]
-    unsafe {
-        let fd = socket.as_raw_fd();
-        let one: libc::c_int = 1;
-        if addr.is_ipv4() {
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IP,
-                libc::IP_TRANSPARENT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IP_TRANSPARENT): {}",
-                    std::io::Error::last_os_error()
-                );
+    {
+        if transparent {
+            set_ip_transparent(&socket, addr.is_ipv6())?;
+            if addr.is_ipv4() {
+                nix::sys::socket::setsockopt(
+                    &socket,
+                    nix::sys::socket::sockopt::Ipv4OrigDstAddr,
+                    &true,
+                )
+                .map_err(io::Error::from)?;
+            } else {
+                nix::sys::socket::setsockopt(
+                    &socket,
+                    nix::sys::socket::sockopt::Ipv6OrigDstAddr,
+                    &true,
+                )
+                .map_err(io::Error::from)?;
             }
-            // IP_RECVORIGDSTADDR is required to retrieve the original destination
-            // of TPROXY UDP datagrams (the eBPF path replaces the destination with
-            // the local tproxy listener address).
-            let ret = libc::setsockopt(
-                fd,
-                libc::IPPROTO_IP,
-                libc::IP_RECVORIGDSTADDR,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IP_RECVORIGDSTADDR): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // Preserve the address in the packet header when ORIGDST is not
-            // available, so only an exact DNS query can reconstruct :53.
-            let ret = libc::setsockopt(
-                fd,
-                libc::IPPROTO_IP,
-                libc::IP_PKTINFO,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IP_PKTINFO): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-        } else {
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IPV6,
-                IPV6_TRANSPARENT_OPT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IPV6_TRANSPARENT): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IPV6,
-                IPV6_RECVORIGDSTADDR_OPT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IPV6_RECVORIGDSTADDR): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            // IPv6 mirrors IPv4's IP_PKTINFO provenance fallback.
-            let ret = libc::setsockopt(
-                fd,
-                libc::IPPROTO_IPV6,
-                libc::IPV6_RECVPKTINFO,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "setsockopt(IPV6_RECVPKTINFO): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
+            set_so_mark(&socket, honk_ebpf_common::DAE_BYPASS_MARK)?;
         }
-        // The listener never originates replies (those go through dedicated
-        // reply sockets), so the mark costs nothing; it is what lets the
-        // eBPF NAT-loopback UDP probe tell this socket apart from a local
-        // service (an unmarked listener would be passed through directly).
-        set_so_mark(socket.as_raw_fd(), honk_ebpf_common::DAE_BYPASS_MARK)?;
+        if addr.is_ipv4() {
+            nix::sys::socket::setsockopt(&socket, nix::sys::socket::sockopt::Ipv4PacketInfo, &true)
+                .map_err(io::Error::from)?;
+        } else {
+            nix::sys::socket::setsockopt(
+                &socket,
+                nix::sys::socket::sockopt::Ipv6RecvPacketInfo,
+                &true,
+            )
+            .map_err(io::Error::from)?;
+        }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = transparent;
 
     socket.bind(&addr.into())?;
     Ok(UdpSocket::from_std(socket.into())?)
@@ -393,33 +287,7 @@ fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
     socket.set_reuse_address(true)?;
 
     #[cfg(target_os = "linux")]
-    unsafe {
-        let fd = socket.as_raw_fd();
-        let one: libc::c_int = 1;
-        if original_dst.is_ipv4() {
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IP,
-                libc::IP_TRANSPARENT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        } else {
-            let ret = libc::setsockopt(
-                fd,
-                libc::SOL_IPV6,
-                IPV6_TRANSPARENT_OPT,
-                &one as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&one) as libc::socklen_t,
-            );
-            if ret != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-    }
+    set_ip_transparent(&socket, original_dst.is_ipv6())?;
 
     socket.bind(&original_dst.into())?;
     UdpSocket::from_std(socket.into())
@@ -488,25 +356,7 @@ fn build_dns_reply_socket(is_v6: bool) -> io::Result<UdpSocket> {
         socket.set_only_v6(true)?;
     }
 
-    unsafe {
-        let fd = socket.as_raw_fd();
-        let one: libc::c_int = 1;
-        let (level, opt) = if is_v6 {
-            (libc::SOL_IPV6, IPV6_TRANSPARENT_OPT)
-        } else {
-            (libc::SOL_IP, libc::IP_TRANSPARENT)
-        };
-        let ret = libc::setsockopt(
-            fd,
-            level,
-            opt,
-            &one as *const _ as *const libc::c_void,
-            std::mem::size_of_val(&one) as libc::socklen_t,
-        );
-        if ret != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
+    set_ip_transparent(&socket, is_v6)?;
 
     let bind_addr = if is_v6 {
         SocketAddr::new(
@@ -585,7 +435,7 @@ async fn send_dns_reply_cached(
     };
     let first = sock
         .async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), client_addr)
+            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
         })
         .await;
     match first {
@@ -609,7 +459,7 @@ async fn send_dns_reply_cached(
     };
     Some(
         sock.async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), client_addr)
+            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
         })
         .await,
     )
@@ -622,6 +472,7 @@ fn sendmsg_with_src(
     fd: RawFd,
     data: &[u8],
     src_ip: std::net::IpAddr,
+    src_ifindex: u32,
     dst: SocketAddr,
 ) -> io::Result<usize> {
     let dst_addr = socket2::SockAddr::from(dst);
@@ -629,14 +480,13 @@ fn sendmsg_with_src(
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    // Sized for the largest pktinfo payload (in6_pktinfo) + cmsg header.
-    let mut cmsg_buf = [0u8; 64];
+    let mut cmsg_buf = CmsgStorage::new();
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
     msg.msg_namelen = dst_addr.len();
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_control = cmsg_buf.bytes.as_mut_ptr() as *mut libc::c_void;
 
     let payload_len = match src_ip {
         std::net::IpAddr::V4(_) => std::mem::size_of::<libc::in_pktinfo>(),
@@ -660,7 +510,7 @@ fn sendmsg_with_src(
                 (*hdr).cmsg_type = libc::IP_PKTINFO;
                 (*hdr).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
                 let pktinfo = libc::CMSG_DATA(hdr) as *mut libc::in_pktinfo;
-                (*pktinfo).ipi_ifindex = 0;
+                (*pktinfo).ipi_ifindex = src_ifindex as libc::c_int;
                 (*pktinfo).ipi_spec_dst = libc::in_addr {
                     s_addr: u32::from(ip).to_be(),
                 };
@@ -674,7 +524,7 @@ fn sendmsg_with_src(
                 (*pktinfo).ipi6_addr = libc::in6_addr {
                     s6_addr: ip.octets(),
                 };
-                (*pktinfo).ipi6_ifindex = 0;
+                (*pktinfo).ipi6_ifindex = src_ifindex;
             }
         }
         let n = libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT);
@@ -683,6 +533,20 @@ fn sendmsg_with_src(
         }
         Ok(n as usize)
     }
+}
+
+pub(super) async fn send_to_with_src(
+    socket: &UdpSocket,
+    data: &[u8],
+    src_ip: std::net::IpAddr,
+    src_ifindex: u32,
+    dst: SocketAddr,
+) -> io::Result<usize> {
+    socket
+        .async_io(Interest::WRITABLE, || {
+            sendmsg_with_src(socket.as_raw_fd(), data, src_ip, src_ifindex, dst)
+        })
+        .await
 }
 
 // Accommodate two IPv6-sized ancillary records (ORIGDST + PKTINFO). The
@@ -732,6 +596,7 @@ pub(super) fn cmsg_control_capacity_is_sufficient() -> bool {
 pub(super) struct UdpRecvMeta {
     pub(super) original_dst_cmsg: Option<SocketAddr>,
     pub(super) packet_dst_ip: Option<std::net::IpAddr>,
+    pub(super) packet_ifindex: Option<u32>,
     pub(super) local_addr: SocketAddr,
 }
 
@@ -741,9 +606,9 @@ pub(super) struct UdpRecvMeta {
 /// fallbacks by [`udp_original_dst`].
 pub(super) async fn recv_from_with_orig_dst(
     socket: &UdpSocket,
+    local_addr: SocketAddr,
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, UdpRecvMeta)> {
-    let local_addr = socket.local_addr()?;
     socket
         .async_io(Interest::READABLE, || {
             recvmsg_origdst(socket.as_raw_fd(), buf, local_addr)
@@ -805,7 +670,7 @@ fn recvmsg_origdst(
     // Only kernel-returned bytes are trusted. A larger value can never make
     // the parser read past our actual allocation.
     let control_len = returned_control_len.min(cmsg_buf.bytes.len());
-    let (original_dst_cmsg, packet_dst_ip) =
+    let (original_dst_cmsg, packet_dst_ip, packet_ifindex) =
         parse_cmsg_control(&cmsg_buf.bytes[..control_len], msg.msg_flags)?;
 
     Ok((
@@ -814,6 +679,7 @@ fn recvmsg_origdst(
         UdpRecvMeta {
             original_dst_cmsg,
             packet_dst_ip,
+            packet_ifindex,
             local_addr,
         },
     ))
@@ -827,7 +693,7 @@ fn recvmsg_origdst(
 pub(super) fn parse_cmsg_control(
     control: &[u8],
     msg_flags: libc::c_int,
-) -> io::Result<(Option<SocketAddr>, Option<std::net::IpAddr>)> {
+) -> io::Result<(Option<SocketAddr>, Option<std::net::IpAddr>, Option<u32>)> {
     if msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -839,6 +705,7 @@ pub(super) fn parse_cmsg_control(
     let mut offset = 0;
     let mut original_dst_cmsg = None;
     let mut packet_dst_ip = None;
+    let mut packet_ifindex = None;
     while offset < control.len() {
         if control.len() - offset < header_len {
             return Err(io::Error::new(
@@ -899,11 +766,12 @@ pub(super) fn parse_cmsg_control(
                     "duplicate PKTINFO cmsg",
                 ));
             }
-            let packet_dst = packet_dst_ip_from_cmsg(cmsg.cmsg_level, cmsg.cmsg_type, data)
-                .ok_or_else(|| {
+            let (packet_dst, ifindex) =
+                packet_info_from_cmsg(cmsg.cmsg_level, cmsg.cmsg_type, data).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "malformed PKTINFO cmsg")
                 })?;
             packet_dst_ip = Some(packet_dst);
+            packet_ifindex = Some(ifindex);
         }
 
         let next = offset
@@ -923,7 +791,7 @@ pub(super) fn parse_cmsg_control(
         offset = next;
     }
 
-    Ok((original_dst_cmsg, packet_dst_ip))
+    Ok((original_dst_cmsg, packet_dst_ip, packet_ifindex))
 }
 
 fn original_dst_from_cmsg(
@@ -962,19 +830,23 @@ fn original_dst_from_cmsg(
     None
 }
 
-pub(super) fn packet_dst_ip_from_cmsg(
+fn packet_info_from_cmsg(
     cmsg_level: libc::c_int,
     cmsg_type: libc::c_int,
     data: &[u8],
-) -> Option<std::net::IpAddr> {
+) -> Option<(std::net::IpAddr, u32)> {
     if cmsg_level == libc::IPPROTO_IP && cmsg_type == libc::IP_PKTINFO {
         if data.len() != std::mem::size_of::<libc::in_pktinfo>() {
             return None;
         }
         let pktinfo = unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<libc::in_pktinfo>()) };
-        return Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
-            u32::from_be(pktinfo.ipi_addr.s_addr),
-        )));
+        let ifindex = u32::try_from(pktinfo.ipi_ifindex).ok()?;
+        return Some((
+            std::net::IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                pktinfo.ipi_addr.s_addr,
+            ))),
+            ifindex,
+        ));
     }
     if cmsg_level == libc::IPPROTO_IPV6 && cmsg_type == libc::IPV6_PKTINFO {
         if data.len() != std::mem::size_of::<libc::in6_pktinfo>() {
@@ -982,30 +854,58 @@ pub(super) fn packet_dst_ip_from_cmsg(
         }
         let pktinfo =
             unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<libc::in6_pktinfo>()) };
-        return Some(std::net::IpAddr::V6(std::net::Ipv6Addr::from(
-            pktinfo.ipi6_addr.s6_addr,
-        )));
+        return Some((
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)),
+            pktinfo.ipi6_ifindex,
+        ));
     }
     None
+}
+
+#[cfg(test)]
+pub(super) fn packet_dst_ip_from_cmsg(
+    cmsg_level: libc::c_int,
+    cmsg_type: libc::c_int,
+    data: &[u8],
+) -> Option<std::net::IpAddr> {
+    packet_info_from_cmsg(cmsg_level, cmsg_type, data).map(|(ip, _)| ip)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UdpOriginalDst {
+    pub(super) address: SocketAddr,
+    pub(super) validated_dns: Option<ValidatedDnsQuery>,
 }
 
 /// Select a real original destination without inventing one from UDP payload
 /// shape. An ORIGDST cmsg is authoritative; PKTINFO can only supply an IP for
 /// a validated DNS query on port 53; a specifically bound listener is the
 /// final fallback. Wildcard listeners with no valid metadata fail closed.
-pub(super) fn udp_original_dst(meta: &UdpRecvMeta, data: &[u8]) -> Option<SocketAddr> {
+pub(super) fn udp_original_dst(meta: &UdpRecvMeta, data: &[u8]) -> Option<UdpOriginalDst> {
     // A present ORIGDST cmsg is authoritative. An unspecified ORIGDST is
     // invalid provenance, so do not downgrade it to pktinfo/local fallback.
     if let Some(original_dst) = meta.original_dst_cmsg {
-        return (!original_dst.ip().is_unspecified()).then_some(original_dst);
+        return (!original_dst.ip().is_unspecified()).then_some(UdpOriginalDst {
+            address: original_dst,
+            validated_dns: None,
+        });
     }
-    if is_exact_dns_query(data)
+
+    let validated_dns = validate_exact_dns_query(data);
+    if let Some(validated_dns) = validated_dns
         && let Some(packet_dst_ip) = meta.packet_dst_ip
         && !packet_dst_ip.is_unspecified()
     {
-        return Some(SocketAddr::new(packet_dst_ip, 53));
+        return Some(UdpOriginalDst {
+            address: SocketAddr::new(packet_dst_ip, 53),
+            validated_dns: Some(validated_dns),
+        });
     }
-    (!meta.local_addr.ip().is_unspecified()).then_some(meta.local_addr)
+
+    (!meta.local_addr.ip().is_unspecified()).then_some(UdpOriginalDst {
+        address: meta.local_addr,
+        validated_dns,
+    })
 }
 
 fn sockaddr_to_std(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> io::Result<SocketAddr> {
@@ -1045,194 +945,30 @@ fn sockaddr_to_std(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> io::R
 }
 
 pub(super) fn get_original_dst(stream: &TcpStream) -> anyhow::Result<SocketAddr> {
-    use std::os::unix::io::AsRawFd;
-    let fd = stream.as_raw_fd();
-
     #[cfg(target_os = "linux")]
-    unsafe {
-        let mut ss: libc::sockaddr_storage = std::mem::zeroed();
-        let mut ss_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        if libc::getsockname(fd, &mut ss as *mut _ as *mut libc::sockaddr, &mut ss_len) < 0 {
-            anyhow::bail!("getsockname: {}", std::io::Error::last_os_error());
-        }
-
-        if ss.ss_family as libc::c_int == libc::AF_INET {
-            let mut addr: libc::sockaddr_in = std::mem::zeroed();
-            let mut addr_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            let ret = libc::getsockopt(
-                fd,
-                libc::SOL_IP,
-                libc::SO_ORIGINAL_DST,
-                &mut addr as *mut _ as *mut libc::c_void,
-                &mut addr_len,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "getsockopt(SO_ORIGINAL_DST): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
+    {
+        if stream.local_addr()?.is_ipv4() {
+            let addr = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::OriginalDst)
+                .map_err(|error| anyhow::anyhow!("getsockopt(SO_ORIGINAL_DST): {error}"))?;
             let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
             let port = u16::from_be(addr.sin_port);
-            return Ok(SocketAddr::new(std::net::IpAddr::V4(ip), port));
+            Ok(SocketAddr::new(std::net::IpAddr::V4(ip), port))
+        } else {
+            let addr =
+                nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::Ip6tOriginalDst)
+                    .map_err(|error| {
+                        anyhow::anyhow!("getsockopt(IP6T_SO_ORIGINAL_DST): {error}")
+                    })?;
+            let ip = std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr);
+            let port = u16::from_be(addr.sin6_port);
+            Ok(SocketAddr::new(std::net::IpAddr::V6(ip), port))
         }
-
-        if ss.ss_family as libc::c_int == libc::AF_INET6 {
-            let mut addr6: libc::sockaddr_in6 = std::mem::zeroed();
-            let mut addr6_len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-            let ret = libc::getsockopt(
-                fd,
-                libc::SOL_IPV6,
-                IP6T_SO_ORIGINAL_DST_OPT,
-                &mut addr6 as *mut _ as *mut libc::c_void,
-                &mut addr6_len,
-            );
-            if ret != 0 {
-                anyhow::bail!(
-                    "getsockopt(IP6T_SO_ORIGINAL_DST): {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            let ip = std::net::Ipv6Addr::from(addr6.sin6_addr.s6_addr);
-            let port = u16::from_be(addr6.sin6_port);
-            return Ok(SocketAddr::new(std::net::IpAddr::V6(ip), port));
-        }
-
-        anyhow::bail!("unsupported socket address family {}", ss.ss_family)
     }
 
     #[cfg(not(target_os = "linux"))]
     {
         let _ = stream;
         anyhow::bail!("TPROXY destination retrieval is only supported on Linux")
-    }
-}
-
-/// Strict DNS query validation shared by provenance, the controller, and
-/// both UDP dispatch paths. It accepts exactly one fully encoded question,
-/// walks every RR declared by the header, consumes the entire datagram, and
-/// requires the controller's `parse_dns_question` consumer to accept it.
-pub(super) fn is_exact_dns_query(data: &[u8]) -> bool {
-    if data.len() < 12 || data[2] & 0x80 != 0 {
-        return false;
-    }
-
-    let qdcount = u16::from_be_bytes([data[4], data[5]]) as usize;
-    if qdcount != 1 {
-        return false;
-    }
-    let counts = [
-        u16::from_be_bytes([data[6], data[7]]) as usize,
-        u16::from_be_bytes([data[8], data[9]]) as usize,
-        u16::from_be_bytes([data[10], data[11]]) as usize,
-    ];
-    let mut pos = 12;
-    // Label starts observed while walking question/owner names. Compression
-    // pointers may only land on these boundaries (not header/RDATA/interior
-    // label bytes). Unparsed RDATA is intentionally not scanned.
-    let mut label_boundaries = vec![false; data.len()];
-
-    if !skip_strict_dns_name(data, &mut pos, &mut label_boundaries)
-        || pos.checked_add(4).is_none_or(|end| end > data.len())
-    {
-        return false;
-    }
-    pos += 4; // QTYPE + QCLASS
-
-    for count in counts {
-        for _ in 0..count {
-            if !skip_strict_dns_name(data, &mut pos, &mut label_boundaries)
-                || pos.checked_add(10).is_none_or(|end| end > data.len())
-            {
-                return false;
-            }
-            let rdlength = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
-            pos += 10; // TYPE + CLASS + TTL + RDLENGTH
-            let Some(rdata_end) = pos.checked_add(rdlength) else {
-                return false;
-            };
-            if rdata_end > data.len() {
-                return false;
-            }
-            pos = rdata_end;
-        }
-    }
-
-    if pos != data.len() {
-        return false;
-    }
-
-    // Keep the shared predicate inside the controller's actual parseable set
-    // so root/binary names fall back to ordinary UDP instead of SERVFAIL.
-    crate::dns::forwarder::parse_dns_question(data).is_some()
-}
-
-/// Bounds-safe name walk that enforces the RFC expanded-name limit and
-/// restricts compression pointers to previously observed label boundaries.
-fn skip_strict_dns_name(data: &[u8], pos: &mut usize, label_boundaries: &mut [bool]) -> bool {
-    let mut cursor = *pos;
-    let mut expanded = 0usize;
-    let mut jumped = false;
-    let mut depth = 0usize;
-
-    loop {
-        if depth > 128 || cursor >= data.len() || cursor >= label_boundaries.len() {
-            return false;
-        }
-
-        if jumped {
-            if !label_boundaries[cursor] {
-                return false;
-            }
-        } else {
-            label_boundaries[cursor] = true;
-        }
-
-        let label_len = data[cursor];
-        if label_len == 0 {
-            if expanded.checked_add(1).is_none_or(|v| v > 255) {
-                return false;
-            }
-            if !jumped {
-                *pos = cursor + 1;
-            }
-            return true;
-        }
-
-        if label_len & 0xc0 == 0xc0 {
-            let Some(&next) = data.get(cursor + 1) else {
-                return false;
-            };
-            let target = (((label_len & 0x3f) as usize) << 8) | next as usize;
-            // Pointers name an earlier observed label start only.
-            if target >= cursor || target >= label_boundaries.len() || !label_boundaries[target] {
-                return false;
-            }
-            if !jumped {
-                *pos = cursor + 2;
-            }
-            jumped = true;
-            cursor = target;
-            depth += 1;
-            continue;
-        }
-
-        if label_len > 63 {
-            return false;
-        }
-
-        let label_octets = 1 + label_len as usize;
-        expanded = match expanded.checked_add(label_octets) {
-            Some(v) if v <= 255 => v,
-            _ => return false,
-        };
-        let Some(next_pos) = cursor.checked_add(label_octets) else {
-            return false;
-        };
-        if next_pos > data.len() {
-            return false;
-        }
-        cursor = next_pos;
     }
 }
 
@@ -1256,6 +992,7 @@ pub(super) async fn udp_fast_path(
     data: &[u8],
     client_addr: SocketAddr,
     original_dst: SocketAddr,
+    validated_dns: Option<ValidatedDnsQuery>,
 ) -> bool {
     // Same drop pre-checks as serve_udp_connection: honk-internal subnet and
     // broadcast/multicast traffic must never be proxied.
@@ -1274,10 +1011,8 @@ pub(super) async fn udp_fast_path(
         return true;
     }
 
-    // Only traffic the controller can consume takes the DNS slow path. The
-    // shared strict predicate guards any PKTINFO-derived port 53; DNS-shaped
-    // traffic to every other authoritative port remains ordinary UDP.
-    if original_dst.port() == 53 && is_exact_dns_query(data) {
+    // A carried proof keeps strict validation out of the Ready hot path.
+    if original_dst.port() == 53 && validated_dns.is_some() {
         return false;
     }
 
@@ -1302,84 +1037,4 @@ pub(super) async fn udp_fast_path(
         EndpointReservation::Enqueued | EndpointReservation::QueueFull
     ));
     true
-}
-
-use crate::dns::forwarder::DomainResolveNotifier;
-
-/// Bridges DNS resolution to eBPF DOMAIN_ROUTING_MAP updates.
-///
-/// When the DNS forwarder resolves a domain (cache miss → upstream),
-/// this notifier extracts the resolved IP addresses and pushes them
-/// into the eBPF domain routing table so that future connections to
-/// those IPs can be matched against domain-based rules in eBPF
-/// without requiring userspace intervention.
-///
-/// Only domain/geosite rules produce map entries (via rule bitmaps).
-/// Domains that fall through to the routing default intentionally get
-/// no entry — connection-time routing still sees the full 5-tuple.
-pub struct DnsBpfNotifier {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    router: Arc<RwLock<Router>>,
-}
-
-impl DnsBpfNotifier {
-    pub fn new(ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>, router: Arc<RwLock<Router>>) -> Self {
-        Self { ebpf, router }
-    }
-}
-
-impl DomainResolveNotifier for DnsBpfNotifier {
-    fn on_domain_resolved(&self, domain: &str, response: &[u8]) {
-        use crate::control::routing_matcher::DOMAIN_BITMAPS;
-        use crate::ebpf::maps::cidr_to_lpm_key;
-        use honk_ebpf_common::DomainRouting;
-
-        let ips = extract_ips_from_dns_response(response);
-        if ips.is_empty() {
-            return;
-        }
-
-        let rule_name = {
-            let router = self.router.blocking_read();
-            match router.route_domain(domain) {
-                Some(m) => m.rule_name.to_string(),
-                None => return,
-            }
-        };
-
-        let bitmaps: Vec<DomainRouting> = {
-            let db = DOMAIN_BITMAPS.read();
-            db.get(&rule_name).cloned().unwrap_or_default()
-        };
-        if bitmaps.is_empty() {
-            return;
-        }
-        let mut merged = DomainRouting::default();
-        for bm in &bitmaps {
-            for (word, value) in merged.bitmap.iter_mut().zip(bm.bitmap) {
-                *word |= value;
-            }
-        }
-
-        let mut ebpf = self.ebpf.blocking_write();
-        for ip in &ips {
-            let prefix = match ip {
-                std::net::IpAddr::V4(_) => format!("{ip}/32"),
-                std::net::IpAddr::V6(_) => format!("{ip}/128"),
-            };
-            if let Ok(lpm_key) = cidr_to_lpm_key(&prefix)
-                && let Err(e) = ebpf.add_domain_ip_bitmap(&lpm_key, &merged)
-            {
-                debug!(
-                    "DNS BPF update: failed to push {} for {} (rule '{}'): {}",
-                    ip, domain, rule_name, e
-                );
-            }
-        }
-
-        debug!(
-            "DNS BPF update: domain={} rule='{}' ips={:?}",
-            domain, rule_name, ips
-        );
-    }
 }

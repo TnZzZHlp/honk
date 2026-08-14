@@ -35,6 +35,32 @@ global {
     }
 
     #[test]
+    fn test_parse_store_subscribe() {
+        assert!(
+            parse_dae_config("global {}")
+                .unwrap()
+                .global
+                .store_subscribe
+        );
+        assert!(
+            !parse_dae_config("global {\n store_subscribe: false\n}")
+                .unwrap()
+                .global
+                .store_subscribe
+        );
+    }
+
+    #[test]
+    fn test_parse_data_dir() {
+        let default = parse_dae_config("global {}").unwrap();
+        assert_eq!(default.global.data_dir, "/var/share/honk");
+
+        let custom = parse_dae_config("global {\n data_dir: '/srv/honk'\n}").unwrap();
+        assert_eq!(custom.global.data_dir, "/srv/honk");
+        custom.validate().unwrap();
+    }
+
+    #[test]
     fn test_parse_wan_only_global() {
         let input = r#"
 global {
@@ -102,6 +128,52 @@ dns {
         // Legacy `outbound:` still accepted.
         let legacy = &config.dns.upstream[8];
         assert_eq!(legacy.outbound.as_deref(), Some("oldproxy"));
+    }
+
+    #[test]
+    fn test_parse_dns_bind_scalar_and_current_dae_bare_udp() {
+        let bare = parse_dae_config("dns {\n bind: 127.0.0.1:53\n}").unwrap();
+        assert_eq!(bare.dns.bind, "127.0.0.1:53");
+        let endpoint = bare.dns.bind_endpoint().unwrap().unwrap();
+        assert!(endpoint.udp_enabled());
+        assert!(!endpoint.tcp_enabled());
+        assert_eq!(endpoint.host(), "127.0.0.1");
+        assert_eq!(endpoint.port(), 53);
+
+        let dual = parse_dae_config("dns {\n bind: 'TcP+UdP://[::1]:0'\n}").unwrap();
+        assert_eq!(dual.dns.bind, "TcP+UdP://[::1]:0");
+        let endpoint = dual.dns.bind_endpoint().unwrap().unwrap();
+        assert!(endpoint.udp_enabled());
+        assert!(endpoint.tcp_enabled());
+        assert_eq!(endpoint.host(), "::1");
+        assert_eq!(endpoint.port(), 0);
+
+        let commented =
+            parse_dae_config("dns {\n bind: 'udp://localhost:53' # local resolver\n}").unwrap();
+        assert_eq!(commented.dns.bind, "udp://localhost:53");
+    }
+
+    #[test]
+    fn test_parse_dns_bind_rejects_invalid_values_clearly() {
+        for value in [
+            "localhost:53",
+            "udp://localhost",
+            "udp://user@localhost:53",
+            "udp://localhost:53/path",
+            "udp://localhost:53?query",
+            "udp://localhost:53#fragment",
+            "udp+tcp://localhost:53",
+            "udp://[::1:53",
+            "udp://localhost:65536",
+        ] {
+            let input = format!("dns {{\n bind: '{value}'\n}}");
+            let error = parse_dae_config(&input).unwrap_err();
+            assert!(matches!(error, crate::ConfigError::Parse(_)), "{value}");
+            assert!(
+                error.to_string().contains("dns.bind"),
+                "error must identify dns.bind for {value}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -176,7 +248,20 @@ node {
     }
 
     #[test]
-    fn test_node_section_rejects_removed_protocols_and_mux() {
+    fn test_parse_vless_mode_link() {
+        let config = parse_dae_config(
+            "node {\n    xudp: 'vless://uuid@example.com:443?vless_mode=xudp#node'\n    cool: 'vless://uuid@example.com:443?vless_mode=mux-cool#node'\n}",
+        )
+        .unwrap();
+        assert_eq!(config.nodes.len(), 2);
+        assert_eq!(config.nodes[0].name, "xudp");
+        assert_eq!(config.nodes[0].vless_mode, crate::node::WireMode::Xudp);
+        assert_eq!(config.nodes[1].name, "cool");
+        assert_eq!(config.nodes[1].vless_mode, crate::node::WireMode::MuxCool);
+    }
+
+    #[test]
+    fn test_node_section_rejects_removed_protocols_and_standalone_mux() {
         for input in [
             "node {\n    'ssr://a'\n}",
             "node {\n    'trojan-go://pw@example.com:443'\n}",
@@ -190,8 +275,8 @@ node {
         }
         let err = parse_dae_config("node {\n    mux = true\n}").unwrap_err();
         assert!(
-            err.to_string().contains("mux"),
-            "mux must be a hard error: {err}"
+            err.to_string().contains("vless_mode"),
+            "standalone mux must direct users to the normalized link mode: {err}"
         );
     }
 
@@ -347,6 +432,14 @@ subscription {
 "#;
         let config = parse_dae_config(input).unwrap();
         assert_eq!(config.subscriptions.len(), 2);
+        assert!(config.subscriptions.iter().all(|sub| sub.enabled));
+        assert!(
+            config
+                .subscriptions
+                .iter()
+                .all(|sub| sub.update_interval == 86_400 && !sub.id.is_nil())
+        );
+        assert_ne!(config.subscriptions[0].id, config.subscriptions[1].id);
     }
 
     #[test]
@@ -386,6 +479,36 @@ global {
         assert_eq!(config.global.check_interval_secs, 30);
         assert_eq!(config.global.check_tolerance_ms, 50);
         assert_eq!(config.global.sniffing_timeout_ms, 30);
+    }
+
+    #[test]
+    fn test_global_check_tolerance_applies_to_dae_urltest_groups() {
+        let config = parse_dae_config(
+            r#"
+global {
+    check_tolerance: 120ms
+}
+group {
+    url {
+        policy: urltest
+    }
+    select {
+        policy: select
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let group = |name: &str| {
+            config
+                .groups
+                .iter()
+                .find(|group| group.name == name)
+                .unwrap_or_else(|| panic!("group '{name}' missing"))
+        };
+        assert_eq!(group("url").tolerance, 120);
+        assert_eq!(group("select").tolerance, 50);
     }
 
     #[test]
@@ -433,6 +556,34 @@ routing {
     }
 
     #[test]
+    fn test_parse_multiline_routing_matcher() {
+        let input = r#"
+routing {
+    sip(10.10.10.24/32,
+        10.10.10.25/32
+    ) -> direct
+    dport(443) -> proxy
+    fallback: block
+}
+"#;
+        let config = parse_dae_config(input).unwrap();
+
+        assert_eq!(config.routing.rules.len(), 2);
+        assert_eq!(
+            config.routing.rules[0].condition.source_ip,
+            vec!["10.10.10.24/32", "10.10.10.25/32"]
+        );
+        assert_eq!(
+            config.routing.clash_rule_display(&config.routing.rules[0]),
+            crate::routing::ClashRuleDisplay::Simple {
+                rule_type: "src-ip-cidr",
+                payload: "10.10.10.24/32,10.10.10.25/32".to_owned(),
+            }
+        );
+        assert_eq!(config.routing.default_outbound, "block");
+    }
+
+    #[test]
     fn test_parse_anytls_node() {
         let input = r#"
 node {
@@ -473,6 +624,9 @@ experimental {
         store_fakeip: true
         store_dns: true
     }
+    udp_nfqueue {
+        enabled: true
+    }
 }
 "#;
         let config = parse_dae_config(input).unwrap();
@@ -488,6 +642,28 @@ experimental {
         assert_eq!(config.experimental.cache_file.cache_id, "router1");
         assert!(config.experimental.cache_file.store_fakeip);
         assert!(config.experimental.cache_file.store_dns);
+        assert!(config.experimental.udp_nfqueue.enabled);
+
+        let defaulted = parse_dae_config("experimental {\n    udp_nfqueue {\n    }\n}").unwrap();
+        assert!(!defaulted.experimental.udp_nfqueue.enabled);
+    }
+
+    #[test]
+    fn test_udp_nfqueue_rejects_unknown_or_invalid_settings() {
+        for input in [
+            "experimental {\n    other {\n        enabled: true\n    }\n}",
+            "experimental {\n    udp_nfqueue {\n        workers: 4\n    }\n}",
+            "experimental {\n    udp_nfqueue {\n        enabled: maybe\n    }\n}",
+        ] {
+            let error = parse_dae_config(input).expect_err("unsupported NFQUEUE config must fail");
+            assert!(matches!(error, crate::ConfigError::Parse(_)), "{error}");
+        }
+
+        let error = crate::Config::from_json_str(
+            r#"{"experimental":{"udp_nfqueue":{"enabled":true,"workers":4}}}"#,
+        )
+        .expect_err("structured config must expose only enabled");
+        assert!(matches!(error, crate::ConfigError::Parse(_)));
     }
 }
 
@@ -594,6 +770,122 @@ group {
 }
 
 #[test]
+fn node_parse_diagnostic_redacts_share_link_credentials() {
+    for uri in [
+        "trojan://super-secret@",
+        "vless://uuid@example.com:443?vless_mode=super-secret",
+    ] {
+        let error = crate::node::Node::from_share_link(uri).unwrap_err();
+        let diagnostic = super::node_parse_diagnostic(&error);
+        assert!(!diagnostic.contains(uri));
+        assert!(!diagnostic.contains("super-secret"));
+    }
+}
+
+#[test]
+fn test_group_subscription_filter_exact_regex_and_compound() {
+    let input = r#"
+subscription {
+    paid: 'https://example.com/paid'
+    free: 'https://example.com/free'
+}
+node {
+    paid-hk: 'socks5://10.0.0.1:1080'
+    ExpireAt-old: 'socks5://10.0.0.2:1080'
+    free-node: 'socks5://10.0.0.3:1080'
+    static: 'socks5://10.0.0.4:1080'
+}
+group {
+    only-paid {
+        filter: subtag('paid')
+    }
+    eligible-paid {
+        filter: subtag(paid) && !name(keyword: 'ExpireAt-')
+    }
+    regex-or-exact {
+        filter: subtag(regex: '^pa', free)
+    }
+    keyword {
+        filter: subtag(keyword: 'aid')
+    }
+    separate-lines-or {
+        filter: subtag(free)
+        filter: name(static)
+    }
+    missing {
+        filter: subtag(unknown)
+    }
+}
+"#;
+    let mut config = parse_dae_config(input).unwrap();
+    let paid = config
+        .subscriptions
+        .iter()
+        .find(|subscription| subscription.name == "paid")
+        .unwrap()
+        .id;
+    let free = config
+        .subscriptions
+        .iter()
+        .find(|subscription| subscription.name == "free")
+        .unwrap()
+        .id;
+    for node in &mut config.nodes {
+        node.subscription_id = match node.name.as_str() {
+            "paid-hk" | "ExpireAt-old" => Some(paid),
+            "free-node" => Some(free),
+            _ => None,
+        };
+    }
+    crate::parser::resolve_group_filters(&mut config.groups, &config.nodes, &config.subscriptions);
+
+    let names = |tag: &str| {
+        let group = config
+            .groups
+            .iter()
+            .find(|group| group.name == tag)
+            .unwrap();
+        let mut names: Vec<_> = group
+            .nodes
+            .iter()
+            .map(|id| {
+                config
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == *id)
+                    .unwrap()
+                    .name
+                    .as_str()
+            })
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(names("only-paid"), vec!["ExpireAt-old", "paid-hk"]);
+    assert_eq!(names("eligible-paid"), vec!["paid-hk"]);
+    assert_eq!(
+        names("regex-or-exact"),
+        vec!["ExpireAt-old", "free-node", "paid-hk"]
+    );
+    assert_eq!(names("keyword"), vec!["ExpireAt-old", "paid-hk"]);
+    assert_eq!(names("separate-lines-or"), vec!["free-node", "static"]);
+    assert!(names("missing").is_empty());
+
+    config
+        .nodes
+        .iter_mut()
+        .find(|node| node.name == "free-node")
+        .unwrap()
+        .subscription_id = Some(paid);
+    crate::parser::resolve_group_filters(&mut config.groups, &config.nodes, &config.subscriptions);
+    let paid_group = config
+        .groups
+        .iter()
+        .find(|group| group.name == "only-paid")
+        .unwrap();
+    assert_eq!(paid_group.nodes.len(), 3);
+}
+#[test]
 fn test_group_filter_multi_tags_comma_and_pipe() {
     let input = r#"
 group {
@@ -663,7 +955,6 @@ dns {
         rule.action,
         crate::dns::DnsRequestAction::Upstream("alidns".to_string())
     );
-    // fallback synced to legacy field
     assert_eq!(config.dns.routing.fallback, "default");
 }
 
@@ -681,7 +972,6 @@ dns {
 "#;
     let config = parse_dae_config(input).unwrap();
     assert_eq!(config.dns.routing.request.rules.len(), 2);
-    // First rule: qtype(a,aaaa) -> alidns
     match &config.dns.routing.request.rules[0].conditions[0] {
         crate::dns::DnsCond::Qtype { not, types } => {
             assert!(!not);
@@ -690,7 +980,6 @@ dns {
         }
         _ => panic!("expected Qtype"),
     }
-    // Second rule: qtype(https) -> reject
     match &config.dns.routing.request.rules[1].conditions[0] {
         crate::dns::DnsCond::Qtype { not, types } => {
             assert!(!not);
@@ -718,9 +1007,7 @@ dns {
 "#;
     let config = parse_dae_config(input).unwrap();
     assert_eq!(config.dns.routing.request.rules.len(), 2);
-    // First rule: AND of qname + qtype
     assert_eq!(config.dns.routing.request.rules[0].conditions.len(), 2);
-    // Second rule: reject
     assert_eq!(
         config.dns.routing.request.rules[1].action,
         crate::dns::DnsRequestAction::Reject
@@ -802,11 +1089,9 @@ dns {
 "#;
     let config = parse_dae_config(input).unwrap();
     assert_eq!(config.dns.routing.response.rules.len(), 2);
-    // First rule
     let rule0 = &config.dns.routing.response.rules[0];
     assert_eq!(rule0.conditions.len(), 2);
     assert_eq!(rule0.action, crate::dns::DnsResponseAction::Accept);
-    // Second rule
     let rule1 = &config.dns.routing.response.rules[1];
     match &rule1.conditions[0] {
         crate::dns::DnsCond::Upstream { not, names } => {
@@ -1007,6 +1292,29 @@ dns {
 fn test_parse_dns_zero_max_cache_size_is_preserved_for_runtime_clamp() {
     let config = parse_dae_config("dns {\n    max_cache_size: 0\n}\n").unwrap();
     assert_eq!(config.dns.cache.max_size, 0);
+}
+
+#[test]
+fn use_host_defaults_off_and_parses_dae_boolean_forms() {
+    assert!(!parse_dae_config("dns {}").unwrap().dns.use_host);
+    assert!(
+        parse_dae_config("dns {\n    use_host: true\n}")
+            .unwrap()
+            .dns
+            .use_host
+    );
+    assert!(
+        parse_dae_config("dns {\n    use_host: on\n}")
+            .unwrap()
+            .dns
+            .use_host
+    );
+    assert!(
+        !parse_dae_config("dns {\n    use_host: false\n}")
+            .unwrap()
+            .dns
+            .use_host
+    );
 }
 
 #[test]

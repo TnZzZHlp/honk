@@ -1,43 +1,36 @@
-//! Per-protocol facts — capabilities, pooling behavior, generation runtime
-//! ownership, and share-link schemes — converged into one table.
-//! These used to be spread across `OutboundCapabilities::for_node`, handler
-//! `pool_ready_streams`/`pool_bare_tcp` overrides, and the runtime-registry
-//! build match.
+//! Per-protocol facts: UDP support, pooling behavior, generation runtime
+//! ownership, and share-link schemes.
 
-use honk_config::node::Node;
+use honk_config::node::{Node, WireMode};
 use honk_config::types::NodeProtocol;
 
-use crate::runtime::{GenerationRuntime, OutboundCapabilities};
+use crate::runtime::GenerationRuntime;
 
-/// The per-protocol facts. Function-typed fields cover per-node conditions
-/// (trojan pools ready streams only on the plain TCP transport; trojan and
-/// anytls carry UDP only when `node.network` allows it).
+/// Per-protocol facts. Function-typed fields cover per-node conditions:
+/// VLESS, Trojan, and AnyTLS gate UDP on `node.network`, while Trojan
+/// ready-stream pooling additionally depends on its transport.
 pub struct ProtocolDescriptor {
     pub protocol: NodeProtocol,
-    pub capabilities: fn(&Node) -> OutboundCapabilities,
+    pub supports_udp: fn(&Node) -> bool,
     pub pool_ready_streams: fn(&Node) -> bool,
     pub pool_bare_tcp: fn(&Node) -> bool,
-    pub generation_runtime: GenerationRuntime,
+    pub generation_runtime: fn(&Node) -> GenerationRuntime,
     pub share_link_schemes: &'static [&'static str],
 }
 
 impl ProtocolDescriptor {
-    pub fn has_generation_runtime(&self) -> bool {
-        self.generation_runtime != GenerationRuntime::None
+    pub fn generation_runtime(&self, node: &Node) -> GenerationRuntime {
+        (self.generation_runtime)(node)
+    }
+
+    pub fn has_generation_runtime(&self, node: &Node) -> bool {
+        self.generation_runtime(node) != GenerationRuntime::None
     }
 }
 
-const fn capabilities(udp: bool, multiplexed: bool) -> OutboundCapabilities {
-    OutboundCapabilities {
-        tcp: true,
-        udp,
-        multiplexed,
-    }
-}
-
-/// The dial-time network gate, shared by the capability table and the
-/// trojan/anytls UDP dial paths: no `network` restriction means UDP is
-/// allowed; otherwise the list must contain "udp".
+/// The dial-time network gate shared by capability predicates and UDP dial
+/// paths: no `network` restriction means UDP is allowed; otherwise the list
+/// must contain "udp".
 pub(crate) fn network_allows_udp(node: &Node) -> bool {
     node.network.as_deref().is_none_or(|network| {
         network
@@ -46,28 +39,43 @@ pub(crate) fn network_allows_udp(node: &Node) -> bool {
     })
 }
 
-fn caps_tcp_udp(_: &Node) -> OutboundCapabilities {
-    capabilities(true, false)
-}
-
-fn caps_tcp_only(_: &Node) -> OutboundCapabilities {
-    capabilities(false, false)
-}
-
-fn caps_trojan(node: &Node) -> OutboundCapabilities {
-    capabilities(network_allows_udp(node), false)
-}
-
-fn caps_anytls(node: &Node) -> OutboundCapabilities {
-    capabilities(network_allows_udp(node), true)
-}
-
 fn never(_: &Node) -> bool {
     false
 }
 
 fn always(_: &Node) -> bool {
     true
+}
+
+fn no_runtime(_: &Node) -> GenerationRuntime {
+    GenerationRuntime::None
+}
+
+fn anytls_runtime(_: &Node) -> GenerationRuntime {
+    GenerationRuntime::AnyTls
+}
+
+fn quic_runtime(_: &Node) -> GenerationRuntime {
+    GenerationRuntime::Quic
+}
+
+fn vless_supports_udp(node: &Node) -> bool {
+    node.vless_mode != WireMode::Legacy && network_allows_udp(node)
+}
+
+fn vless_pool_bare_tcp(node: &Node) -> bool {
+    matches!(
+        node.vless_mode,
+        WireMode::Legacy | WireMode::UotV2 | WireMode::Xudp
+    )
+}
+
+fn vless_runtime(node: &Node) -> GenerationRuntime {
+    match node.vless_mode {
+        WireMode::H2mux | WireMode::H2muxPadded => GenerationRuntime::VlessH2Mux,
+        WireMode::MuxCool => GenerationRuntime::VlessCoolMux,
+        WireMode::Legacy | WireMode::UotV2 | WireMode::Xudp => GenerationRuntime::None,
+    }
 }
 
 /// Poolable only on the plain TCP transport: `dial()` completes the TLS
@@ -83,34 +91,34 @@ fn trojan_pool_ready_streams(node: &Node) -> bool {
 static DESCRIPTORS: &[ProtocolDescriptor] = &[
     ProtocolDescriptor {
         protocol: NodeProtocol::SS,
-        capabilities: caps_tcp_udp,
+        supports_udp: always,
         pool_ready_streams: never,
         pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        generation_runtime: no_runtime,
         share_link_schemes: &["ss"],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::Trojan,
-        capabilities: caps_trojan,
+        supports_udp: network_allows_udp,
         pool_ready_streams: trojan_pool_ready_streams,
         pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        generation_runtime: no_runtime,
         share_link_schemes: &["trojan"],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::VMess,
-        capabilities: caps_tcp_only,
+        supports_udp: never,
         pool_ready_streams: never,
         pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        generation_runtime: no_runtime,
         share_link_schemes: &["vmess"],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::VLess,
-        capabilities: caps_tcp_only,
+        supports_udp: vless_supports_udp,
         pool_ready_streams: never,
-        pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        pool_bare_tcp: vless_pool_bare_tcp,
+        generation_runtime: vless_runtime,
         share_link_schemes: &["vless"],
     },
     // After the greeting (+ optional RFC 1929 auth) and a successful CONNECT
@@ -119,10 +127,10 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
     // stream is safe to pool and reuse directly.
     ProtocolDescriptor {
         protocol: NodeProtocol::Socks5,
-        capabilities: caps_tcp_udp,
+        supports_udp: always,
         pool_ready_streams: always,
         pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        generation_runtime: no_runtime,
         share_link_schemes: &["socks5", "socks4", "socks4a"],
     },
     // QUIC-based (hy2/tuic/juicity): a pooled bare TCP is unusable — their
@@ -130,54 +138,53 @@ static DESCRIPTORS: &[ProtocolDescriptor] = &[
     // would poison the first flow).
     ProtocolDescriptor {
         protocol: NodeProtocol::Hysteria2,
-        capabilities: caps_tcp_udp,
+        supports_udp: always,
         pool_ready_streams: never,
         pool_bare_tcp: never,
-        generation_runtime: GenerationRuntime::Quic,
+        generation_runtime: quic_runtime,
         share_link_schemes: &["hysteria2", "hysteria"],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::Tuic,
-        capabilities: caps_tcp_udp,
+        supports_udp: always,
         pool_ready_streams: never,
         pool_bare_tcp: never,
-        generation_runtime: GenerationRuntime::Quic,
+        generation_runtime: quic_runtime,
         share_link_schemes: &["tuic"],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::Juicity,
-        capabilities: caps_tcp_udp,
+        supports_udp: always,
         pool_ready_streams: never,
         pool_bare_tcp: never,
-        generation_runtime: GenerationRuntime::Quic,
+        generation_runtime: quic_runtime,
         share_link_schemes: &["juicity"],
     },
-    // Multiplexed: the session pool already keeps warm connections; a pooled
-    // bare TCP would force a new session (TLS + auth) per flow, and sessions
-    // created over the pool cap leak (orphaned from the janitor, held forever
-    // by their demux task).
+    // Multiplexed: the node-owned session pool already keeps reusable
+    // connections. Bare-TCP or ready-stream pooling would bypass that owner,
+    // creating an untracked TLS/auth session outside its lifecycle.
     ProtocolDescriptor {
         protocol: NodeProtocol::AnyTLS,
-        capabilities: caps_anytls,
+        supports_udp: network_allows_udp,
         pool_ready_streams: never,
         pool_bare_tcp: never,
-        generation_runtime: GenerationRuntime::AnyTls,
+        generation_runtime: anytls_runtime,
         share_link_schemes: &["anytls"],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::Direct,
-        capabilities: caps_tcp_udp,
+        supports_udp: always,
         pool_ready_streams: never,
         pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        generation_runtime: no_runtime,
         share_link_schemes: &[],
     },
     ProtocolDescriptor {
         protocol: NodeProtocol::Block,
-        capabilities: caps_tcp_only,
+        supports_udp: never,
         pool_ready_streams: never,
         pool_bare_tcp: always,
-        generation_runtime: GenerationRuntime::None,
+        generation_runtime: no_runtime,
         share_link_schemes: &[],
     },
 ];
@@ -214,12 +221,59 @@ mod tests {
 
     #[test]
     fn generation_runtime_matches_protocol_family() {
-        assert!(descriptor(NodeProtocol::AnyTLS).has_generation_runtime());
-        assert!(descriptor(NodeProtocol::Tuic).has_generation_runtime());
-        assert!(descriptor(NodeProtocol::Juicity).has_generation_runtime());
-        assert!(descriptor(NodeProtocol::Hysteria2).has_generation_runtime());
-        assert!(!descriptor(NodeProtocol::Trojan).has_generation_runtime());
-        assert!(!descriptor(NodeProtocol::Direct).has_generation_runtime());
+        let node = |protocol| Node {
+            protocol,
+            ..Default::default()
+        };
+        for protocol in [
+            NodeProtocol::AnyTLS,
+            NodeProtocol::Tuic,
+            NodeProtocol::Juicity,
+            NodeProtocol::Hysteria2,
+        ] {
+            let node = node(protocol);
+            assert!(descriptor(protocol).has_generation_runtime(&node));
+        }
+        for protocol in [
+            NodeProtocol::VLess,
+            NodeProtocol::Trojan,
+            NodeProtocol::Direct,
+        ] {
+            let node = node(protocol);
+            assert!(!descriptor(protocol).has_generation_runtime(&node));
+        }
+    }
+
+    #[test]
+    fn vless_capabilities_follow_wire_mode() {
+        let descriptor = descriptor(NodeProtocol::VLess);
+        for (mode, udp, bare, runtime) in [
+            (WireMode::Legacy, false, true, GenerationRuntime::None),
+            (WireMode::UotV2, true, true, GenerationRuntime::None),
+            (WireMode::Xudp, true, true, GenerationRuntime::None),
+            (WireMode::H2mux, true, false, GenerationRuntime::VlessH2Mux),
+            (
+                WireMode::H2muxPadded,
+                true,
+                false,
+                GenerationRuntime::VlessH2Mux,
+            ),
+            (
+                WireMode::MuxCool,
+                true,
+                false,
+                GenerationRuntime::VlessCoolMux,
+            ),
+        ] {
+            let node = Node {
+                protocol: NodeProtocol::VLess,
+                vless_mode: mode,
+                ..Default::default()
+            };
+            assert_eq!((descriptor.supports_udp)(&node), udp);
+            assert_eq!((descriptor.pool_bare_tcp)(&node), bare);
+            assert_eq!(descriptor.generation_runtime(&node), runtime);
+        }
     }
 
     #[test]
@@ -228,34 +282,42 @@ mod tests {
             protocol: NodeProtocol::Trojan,
             ..Default::default()
         };
-        let trojan = descriptor(NodeProtocol::Trojan).capabilities;
-        assert!(trojan(&base).udp, "no network restriction allows UDP");
+        let trojan = descriptor(NodeProtocol::Trojan).supports_udp;
+        assert!(trojan(&base), "no network restriction allows UDP");
         let ws_only = Node {
             network: Some("ws".to_string()),
             ..base.clone()
         };
-        assert!(!trojan(&ws_only).udp);
+        assert!(!trojan(&ws_only));
         let mixed = Node {
             network: Some("tcp, udp".to_string()),
             ..base.clone()
         };
-        assert!(trojan(&mixed).udp);
+        assert!(trojan(&mixed));
 
-        let anytls = descriptor(NodeProtocol::AnyTLS).capabilities;
+        let anytls = descriptor(NodeProtocol::AnyTLS).supports_udp;
         let ws_only = Node {
             protocol: NodeProtocol::AnyTLS,
             network: Some("ws".to_string()),
             ..Default::default()
         };
-        let caps = anytls(&ws_only);
-        assert!(caps.multiplexed && !caps.udp);
+        assert!(!anytls(&ws_only));
 
-        let ss = descriptor(NodeProtocol::SS).capabilities;
+        let vless = descriptor(NodeProtocol::VLess).supports_udp;
+        let tcp_only = Node {
+            protocol: NodeProtocol::VLess,
+            vless_mode: WireMode::H2mux,
+            network: Some("tcp".to_string()),
+            ..Default::default()
+        };
+        assert!(!vless(&tcp_only));
+
+        let ss = descriptor(NodeProtocol::SS).supports_udp;
         let restricted = Node {
             protocol: NodeProtocol::SS,
             network: Some("tcp".to_string()),
             ..Default::default()
         };
-        assert!(ss(&restricted).udp, "SS UDP is not network-gated");
+        assert!(ss(&restricted), "SS UDP is not network-gated");
     }
 }

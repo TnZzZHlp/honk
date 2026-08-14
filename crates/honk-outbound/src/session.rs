@@ -2,13 +2,11 @@
 //! QUIC protocols keep their own single-connection holder —
 //! see `quic::QuicClient`).
 //!
-//! What this centralizes (previously re-implemented, slightly
-//! differently, per protocol):
-//!
-//! - one pool per key (per-node constant in the runtime-registry world),
-//!   with a hard session cap;
-//! - least-loaded scheduling over `Active` sessions (Draining ones take
-//!   no new channels);
+//! Pool invariants:
+//! - one node-owned pool with a hard reusable-session cap; draining sessions
+//!   may overlap their replacements until existing channels finish;
+//! - optional idle-first spreading, then least-loaded scheduling over `Active`
+//!   sessions (Draining ones take no new channels);
 //! - **pool-owned dial single-flight**: the first caller to find no
 //!   in-flight dial registers it and the pool spawns the dial task — a
 //!   cancelled caller only ends its own wait, never the shared dial
@@ -22,10 +20,10 @@
 //! - RAII stream-slot permits (`SessionPermit`) as the single capacity
 //!   truth, and [`SessionPool::open_with`] for atomic reserve+open;
 //! - idle reaping, jittered max-age drains and optional prewarm
-//!   (`min_idle`) via one janitor per key;
+//!   (`min_idle`) via one janitor;
 //! - generation retirement that rejects new work while live stream permits
 //!   drain, distinct from process shutdown's immediate force-close;
-//! - a metrics snapshot (sessions, streams, dial failures) per key.
+//! - a metrics snapshot (sessions, streams, dial failures).
 //!
 //! What stays protocol-owned: session establishment, stream open,
 //! framing, heartbeats. The pool only knows [`ManagedSession`].
@@ -34,6 +32,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use anyhow::anyhow;
@@ -43,11 +42,15 @@ use parking_lot::Mutex;
 /// Pool sizing and lifecycle policy.
 #[derive(Debug, Clone)]
 pub struct SessionPoolConfig {
-    /// Hard cap on live sessions per key (including the in-flight dial).
+    /// Hard cap on reusable sessions and physical dials. Draining sessions
+    /// with live channels may temporarily overlap their replacements.
     pub max_sessions: usize,
     /// Soft per-session stream cap: sessions at or above it are skipped
     /// by the scheduler (a new session is dialed instead).
     pub max_streams_per_session: usize,
+    /// Prefer an idle session; while every usable session is busy, establish
+    /// another one up to `max_sessions` before multiplexing more streams.
+    pub spread_sessions: bool,
     /// Janitor tick (prune + prewarm cadence).
     pub janitor_interval: Duration,
     /// First dial-failure backoff; doubles per consecutive failure up to
@@ -66,6 +69,7 @@ impl Default for SessionPoolConfig {
         Self {
             max_sessions: 8,
             max_streams_per_session: 8,
+            spread_sessions: false,
             janitor_interval: Duration::from_secs(30),
             dial_backoff: Duration::from_secs(1),
             max_dial_backoff: Duration::from_secs(30),
@@ -87,30 +91,40 @@ pub enum SessionState {
 
 /// RAII stream-slot reservation on one session — the single capacity
 /// truth. Released on Drop (stream end, failed open, caller cancel).
-pub struct SessionPermit<S> {
+pub struct SessionPermit<S: ManagedSession> {
     session: Arc<S>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    capacity_notify: Option<Arc<Notify>>,
 }
 
-impl<S> SessionPermit<S> {
+impl<S: ManagedSession> SessionPermit<S> {
     pub fn new(session: Arc<S>, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         Self {
             session,
-            _permit: permit,
+            permit: Some(permit),
+            capacity_notify: None,
         }
     }
 
-    /// The session this permit reserves capacity on.
-    // Used by the typed-event/writer work (3B).
-    #[allow(dead_code)]
-    pub fn session(&self) -> &Arc<S> {
-        &self.session
+    fn with_capacity_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.capacity_notify = Some(notify);
+        self
     }
 }
 
-impl<S> std::fmt::Debug for SessionPermit<S> {
+impl<S: ManagedSession> std::fmt::Debug for SessionPermit<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionPermit").finish_non_exhaustive()
+    }
+}
+
+impl<S: ManagedSession> Drop for SessionPermit<S> {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        self.session.permit_released();
+        if let Some(notify) = self.capacity_notify.take() {
+            notify.notify_one();
+        }
     }
 }
 
@@ -140,6 +154,8 @@ pub trait ManagedSession: Send + Sync {
     /// Stop accepting new logical channels (GOAWAY, max-age); existing
     /// ones run to the end and the session closes at zero.
     fn begin_drain(&self) {}
+    /// Observe release after the semaphore slot becomes available.
+    fn permit_released(&self) {}
     /// Atomically reserve one stream slot: check `Active` → acquire →
     /// re-check `Active` (a session that began draining in between
     /// releases the permit immediately and reports `None`). Default `None`
@@ -199,16 +215,10 @@ pub enum OpenError {
     /// The target/protocol refused or auth failed: the session is
     /// healthy — surface immediately, never retry.
     Refused(anyhow::Error),
-}
-
-impl OpenError {
-    // Used by the typed-event mapping (3B).
-    #[allow(dead_code)]
-    pub fn into_inner(self) -> anyhow::Error {
-        match self {
-            OpenError::Session(e) | OpenError::Refused(e) => e,
-        }
-    }
+    /// The carrier stopped accepting new streams but existing streams remain
+    /// valid. Drain it and retry on a fresh session without force-closing it.
+    #[cfg_attr(not(feature = "rprx"), allow(dead_code))]
+    Draining(anyhow::Error),
 }
 
 /// A speculative checkout atomically either reserves one stream on an
@@ -235,7 +245,6 @@ impl<S: ManagedSession + 'static> std::fmt::Debug for SpeculativeCheckout<S> {
 /// detached session, so cancellation cannot populate the pool.
 pub struct DetachedSessionReservation<S: ManagedSession + 'static> {
     pool: Arc<SessionPool<S>>,
-    key: String,
     slot_id: u64,
     active: bool,
 }
@@ -243,13 +252,12 @@ pub struct DetachedSessionReservation<S: ManagedSession + 'static> {
 impl<S: ManagedSession + 'static> std::fmt::Debug for DetachedSessionReservation<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DetachedSessionReservation")
-            .field("key", &self.key)
             .field("slot_id", &self.slot_id)
             .finish_non_exhaustive()
     }
 }
 
-/// Per-key pool state.
+/// Pool state.
 struct KeyPool<S> {
     sessions: Vec<Arc<S>>,
     /// Caller-owned speculative dial slots. The `Option` is filled after a
@@ -269,8 +277,12 @@ struct KeyPool<S> {
     /// Consecutive dial failures and when the next dial is allowed.
     dial_failures: u32,
     next_dial_at: Option<Instant>,
-    /// Whether the janitor task for this key is running.
+    /// Whether the pool janitor task is running.
     janitor_running: bool,
+    /// Configured standby floor; zero lets unpinned idle sessions drain.
+    base_min_idle: usize,
+    /// Runtime retention owned by selector/UDP warm policies.
+    warm_retained: bool,
 }
 
 impl<S> Default for KeyPool<S> {
@@ -284,6 +296,8 @@ impl<S> Default for KeyPool<S> {
             dial_failures: 0,
             next_dial_at: None,
             janitor_running: false,
+            base_min_idle: 0,
+            warm_retained: false,
         }
     }
 }
@@ -296,8 +310,7 @@ impl<S> Default for KeyPool<S> {
 /// next caller re-elects a leader. A cancelled caller never touches the
 /// failure count or backoff.
 struct DialGuard<S> {
-    keys: Arc<Mutex<HashMap<String, KeyPool<S>>>>,
-    key: String,
+    pool: Arc<Mutex<KeyPool<S>>>,
     inflight_id: u64,
     armed: bool,
 }
@@ -307,54 +320,36 @@ impl<S> Drop for DialGuard<S> {
         if !self.armed {
             return;
         }
-        let mut keys = self.keys.lock();
-        if let Some(pool) = keys.get_mut(&self.key)
-            && pool.dial_done.as_ref().map(|(id, _)| *id) == Some(self.inflight_id)
-        {
+        let mut pool = self.pool.lock();
+        if pool.dial_done.as_ref().map(|(id, _)| *id) == Some(self.inflight_id) {
             pool.dial_done = None;
         }
     }
 }
 
-/// Aggregate pool metrics (clash-API / diagnostics snapshot).
+/// Aggregate pool metrics used by behavioral tests.
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
-// Used by the clash API once pools are wired into it.
-#[allow(dead_code)]
 pub struct PoolMetrics {
-    pub keys: usize,
     pub sessions: usize,
-    pub active_streams: usize,
-    pub dial_failures: u64,
 }
 
-/// Generic session pool. Cheap to clone (shares the inner state); one
-/// instance per protocol replaces its bespoke static manager.
+/// Generic node-owned session pool. One instance replaces each node's
+/// bespoke/static manager.
 pub struct SessionPool<S: ManagedSession + 'static> {
     config: SessionPoolConfig,
-    keys: Arc<Mutex<HashMap<String, KeyPool<S>>>>,
-    dial_failures_total: Arc<AtomicUsize>,
+    pool: Arc<Mutex<KeyPool<S>>>,
     state: Arc<AtomicUsize>,
     shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    capacity_notify: Arc<Notify>,
 }
 
 impl<S: ManagedSession + 'static> std::fmt::Debug for SessionPool<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionPool")
             .field("state", &self.state())
-            .field("keys", &self.keys.lock().len())
+            .field("sessions", &self.pool.lock().sessions.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl<S: ManagedSession + 'static> Clone for SessionPool<S> {
-    fn clone(&self) -> Self {
-        Self {
-            config: self.config.clone(),
-            keys: Arc::clone(&self.keys),
-            dial_failures_total: Arc::clone(&self.dial_failures_total),
-            state: Arc::clone(&self.state),
-            shutdown_tx: Arc::clone(&self.shutdown_tx),
-        }
     }
 }
 
@@ -363,15 +358,23 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         Self {
             config,
-            keys: Arc::new(Mutex::new(HashMap::new())),
-            dial_failures_total: Arc::new(AtomicUsize::new(0)),
+            pool: Arc::new(Mutex::new(KeyPool::default())),
             state: Arc::new(AtomicUsize::new(PoolState::Running as usize)),
             shutdown_tx: Arc::new(shutdown_tx),
+            capacity_notify: Arc::new(Notify::new()),
         }
     }
 
     fn state(&self) -> PoolState {
         PoolState::from(self.state.load(Ordering::Acquire))
+    }
+
+    fn occupied_slots(pool: &KeyPool<S>) -> usize {
+        pool.sessions
+            .iter()
+            .filter(|session| session.state() == SessionState::Active)
+            .count()
+            + pool.provisional.len()
     }
 
     #[cfg(test)]
@@ -383,19 +386,16 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         anyhow!("session pool is closed")
     }
 
-    /// Whether this key has a currently usable session. This uses the same
+    /// Whether the pool has a currently usable session. This uses the same
     /// active/capacity predicate as `offer`, without registering a dial.
-    pub fn has_usable_session(&self, key: &str) -> bool {
+    pub fn has_usable_session(&self) -> bool {
         if self.state() != PoolState::Running {
             return false;
         }
-        let mut keys = self.keys.lock();
+        let mut pool = self.pool.lock();
         if self.state() != PoolState::Running {
             return false;
         }
-        let Some(pool) = keys.get_mut(key) else {
-            return false;
-        };
         pool.sessions.retain(|session| !session.is_closed());
         pool.sessions.iter().any(|session| {
             session.state() == SessionState::Active
@@ -403,27 +403,66 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         })
     }
 
-    /// Live (not closed) session count for `key` — the warm-resource gauge
-    /// behind `/stats`.
-    pub fn live_session_count(&self, key: &str) -> usize {
-        let mut keys = self.keys.lock();
-        let Some(pool) = keys.get_mut(key) else {
-            return 0;
-        };
+    /// Live (not closed) session count — the warm-resource gauge behind
+    /// `/stats`.
+    pub fn live_session_count(&self) -> usize {
+        let mut pool = self.pool.lock();
         pool.sessions.retain(|session| !session.is_closed());
         pool.sessions.len()
     }
 
-    /// Offer the least-loaded live session, dialing one when none is
-    /// usable. Concurrent dials for the same key share one establishment:
-    /// the FIRST caller to find no inflight registers the dial and the
-    /// pool spawns it as an owned task — cancelling any caller only ends
-    /// its own wait, never the shared dial. Dial failures broadcast to
-    /// every waiter; repeated failures back off per key.
-    pub async fn offer<F, Fut>(&self, key: &str, dial: F) -> anyhow::Result<Arc<S>>
+    /// Pin or unpin a reusable warm session. Unpinning immediately closes
+    /// idle sessions above the explicit standby floor and drains active excess
+    /// sessions without cutting their streams.
+    pub fn set_warm_retained(&self, retained: bool) {
+        if self.state() != PoolState::Running {
+            return;
+        }
+        let to_close = {
+            let mut pool = self.pool.lock();
+            if self.state() != PoolState::Running {
+                return;
+            }
+            pool.warm_retained = retained;
+            if retained {
+                Vec::new()
+            } else {
+                pool.sessions.retain(|session| !session.is_closed());
+                let mut active_kept = 0usize;
+                let mut to_close = Vec::new();
+                for session in &pool.sessions {
+                    if session.state() == SessionState::Active && active_kept < pool.base_min_idle {
+                        active_kept += 1;
+                        continue;
+                    }
+                    session.begin_drain();
+                    if session.active_streams() == 0 {
+                        to_close.push(Arc::clone(session));
+                    }
+                }
+                pool.sessions
+                    .retain(|session| !to_close.iter().any(|closed| Arc::ptr_eq(closed, session)));
+                to_close
+            }
+        };
+        for session in to_close {
+            session.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_warm_retained(&self) -> bool {
+        self.pool.lock().warm_retained
+    }
+
+    /// Offer a live session. Pools may fill idle physical-session capacity
+    /// before least-loaded multiplexing; otherwise a new session is dialed
+    /// only when none is usable. Concurrent callers share one pool-owned
+    /// establishment, and dial failures back off for the pool.
+    pub async fn offer<F, Fut>(&self, dial: F) -> anyhow::Result<Arc<S>>
     where
         F: FnOnce() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
     {
         let mut dial = Some(dial);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
@@ -439,15 +478,15 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 Register(u64, tokio::sync::watch::Sender<DialSignal>),
                 Wait(tokio::sync::watch::Receiver<DialSignal>),
                 Backoff(Duration),
+                Capacity,
             }
             let step = {
-                let mut keys = self.keys.lock();
+                let mut pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     Step::Closed
                 } else {
-                    let pool = keys.entry(key.to_string()).or_default();
                     pool.sessions.retain(|s| !s.is_closed());
-                    if let Some(s) = pool
+                    let candidate = pool
                         .sessions
                         .iter()
                         // Draining sessions take no new channels.
@@ -455,9 +494,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                             s.state() == SessionState::Active
                                 && s.active_streams() < self.config.max_streams_per_session
                         })
-                        .min_by_key(|s| s.active_streams())
-                    {
-                        Step::Have(Arc::clone(s))
+                        .min_by_key(|s| s.active_streams());
+                    let occupied_slots = Self::occupied_slots(&pool);
+                    let should_spread = self.config.spread_sessions
+                        && candidate.is_some_and(|session| session.active_streams() > 0)
+                        && occupied_slots < self.config.max_sessions;
+                    if !should_spread && let Some(candidate) = candidate {
+                        Step::Have(Arc::clone(candidate))
                     } else if let Some((_, done)) = &pool.dial_done {
                         Step::Wait(done.subscribe())
                     } else if let Some(wait) = pool
@@ -465,15 +508,11 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         .and_then(|t| t.checked_duration_since(Instant::now()))
                         .filter(|w| *w > Duration::ZERO)
                     {
-                        Step::Backoff(wait)
-                    } else if pool.sessions.len() + pool.provisional.len()
-                        >= self.config.max_sessions
-                    {
-                        // At the hard cap with every session saturated (including
-                        // caller-owned speculative slots): wait
-                        // for capacity to free up (a stream closes, a session
-                        // is reaped) instead of stampeding past the cap.
-                        Step::Backoff(self.config.janitor_interval.min(Duration::from_secs(5)))
+                        candidate.map_or(Step::Backoff(wait), |session| {
+                            Step::Have(Arc::clone(session))
+                        })
+                    } else if occupied_slots >= self.config.max_sessions {
+                        candidate.map_or(Step::Capacity, |session| Step::Have(Arc::clone(session)))
                     } else {
                         let id = pool.next_inflight_id;
                         pool.next_inflight_id += 1;
@@ -487,6 +526,14 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             match step {
                 Step::Closed => return Err(Self::pool_closed_err()),
                 Step::Have(s) => return Ok(s),
+                Step::Capacity => {
+                    tokio::select! {
+                        _ = self.capacity_notify.notified() => {}
+                        _ = shutdown_rx.changed() => {
+                            return Err(Self::pool_closed_err());
+                        }
+                    }
+                }
                 Step::Backoff(wait) => {
                     tokio::select! {
                         _ = tokio::time::sleep(wait) => {}
@@ -514,6 +561,9 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     match signal {
                         DialSignal::Closed => return Err(Self::pool_closed_err()),
                         DialSignal::Failed(e) => {
+                            if self.config.spread_sessions && self.has_usable_session() {
+                                continue;
+                            }
                             return Err(anyhow::anyhow!(e).context("session dial failed"));
                         }
                         DialSignal::Pending | DialSignal::Done => {}
@@ -529,16 +579,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         // offered) — fail instead of panic/re-dialing.
                         return Err(anyhow!("session established but immediately unusable"));
                     };
-                    let task_keys = Arc::clone(&self.keys);
-                    let task_key = key.to_string();
-                    let failures_total = Arc::clone(&self.dial_failures_total);
+                    let task_pool = Arc::clone(&self.pool);
                     let task_state = Arc::clone(&self.state);
                     let config = self.config.clone();
                     let mut task_shutdown_rx = self.shutdown_tx.subscribe();
                     tokio::spawn(async move {
                         let mut guard = DialGuard {
-                            keys: Arc::clone(&task_keys),
-                            key: task_key.clone(),
+                            pool: Arc::clone(&task_pool),
                             inflight_id: id,
                             armed: true,
                         };
@@ -547,7 +594,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                             _ = task_shutdown_rx.changed() => None,
                         };
                         let signal = {
-                            let mut keys = task_keys.lock();
+                            let mut pool = task_pool.lock();
                             if PoolState::from(task_state.load(Ordering::Acquire))
                                 != PoolState::Running
                             {
@@ -556,15 +603,12 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                     // published: protocol-owned tasks may retain its Arc.
                                     session.close();
                                 }
-                                if let Some(pool) = keys.get_mut(&task_key)
-                                    && pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id)
-                                {
+                                if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
                                     pool.dial_done = None;
                                 }
                                 guard.armed = false;
                                 DialSignal::Closed
                             } else {
-                                let pool = keys.entry(task_key.clone()).or_default();
                                 if pool.dial_done.as_ref().map(|(i, _)| *i) == Some(id) {
                                     pool.dial_done = None;
                                 }
@@ -577,7 +621,6 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                         DialSignal::Done
                                     }
                                     Ok(Err(e)) => {
-                                        failures_total.fetch_add(1, Ordering::Relaxed);
                                         pool.dial_failures += 1;
                                         let shift = pool.dial_failures.min(8) - 1;
                                         let backoff =
@@ -591,7 +634,6 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                                         ))))
                                     }
                                     Err(_panic) => {
-                                        failures_total.fetch_add(1, Ordering::Relaxed);
                                         pool.dial_failures += 1;
                                         pool.next_dial_at =
                                             Some(Instant::now() + config.dial_backoff);
@@ -615,10 +657,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     /// one caller-owned speculative physical dial. Unlike [`Self::offer`], a
     /// detached dial is never spawned by the pool: aborting its caller drops
     /// the reservation and therefore the dial/session with it.
-    pub async fn checkout_speculative(
-        self: &Arc<Self>,
-        key: &str,
-    ) -> anyhow::Result<SpeculativeCheckout<S>> {
+    pub async fn checkout_speculative(self: &Arc<Self>) -> anyhow::Result<SpeculativeCheckout<S>> {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         loop {
             enum Step<S: ManagedSession + 'static> {
@@ -626,21 +665,26 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 Shared(Arc<S>, SessionPermit<S>),
                 Wait(tokio::sync::watch::Receiver<DialSignal>),
                 Backoff(Duration),
+                Capacity,
                 Detached(u64),
             }
             let step = {
-                let mut keys = self.keys.lock();
+                let mut pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     Step::Closed
                 } else {
-                    let pool = keys.entry(key.to_string()).or_default();
                     pool.sessions.retain(|session| !session.is_closed());
                     if let Some((session, permit)) = pool.sessions.iter().find_map(|session| {
                         if session.state() != SessionState::Active {
                             return None;
                         }
                         let session = Arc::clone(session);
-                        session.try_reserve().map(|permit| (session, permit))
+                        session.try_reserve().map(|permit| {
+                            (
+                                session,
+                                permit.with_capacity_notify(Arc::clone(&self.capacity_notify)),
+                            )
+                        })
                     }) {
                         Step::Shared(session, permit)
                     } else if let Some((_, done)) = &pool.dial_done {
@@ -653,12 +697,8 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                         .filter(|wait| *wait > Duration::ZERO)
                     {
                         Step::Backoff(wait)
-                    } else if pool.sessions.len()
-                        + pool.provisional.len()
-                        + usize::from(pool.dial_done.is_some())
-                        >= self.config.max_sessions
-                    {
-                        Step::Backoff(self.config.janitor_interval.min(Duration::from_secs(5)))
+                    } else if Self::occupied_slots(&pool) >= self.config.max_sessions {
+                        Step::Capacity
                     } else {
                         let slot_id = pool.next_provisional_id;
                         pool.next_provisional_id += 1;
@@ -676,10 +716,15 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 Step::Detached(slot_id) => {
                     return Ok(SpeculativeCheckout::Detached(DetachedSessionReservation {
                         pool: Arc::clone(self),
-                        key: key.to_string(),
                         slot_id,
                         active: true,
                     }));
+                }
+                Step::Capacity => {
+                    tokio::select! {
+                        _ = self.capacity_notify.notified() => {}
+                        _ = shutdown_rx.changed() => return Err(Self::pool_closed_err()),
+                    }
                 }
                 Step::Backoff(wait) => {
                     tokio::select! {
@@ -712,12 +757,13 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     }
 
     /// Drop a session from the pool and close it.
-    pub fn invalidate(&self, key: &str, session: &Arc<S>) {
+    pub fn invalidate(&self, session: &Arc<S>) {
         session.close();
-        let mut keys = self.keys.lock();
-        if let Some(pool) = keys.get_mut(key) {
+        {
+            let mut pool = self.pool.lock();
             pool.sessions.retain(|s| !Arc::ptr_eq(s, session));
         }
+        self.capacity_notify.notify_one();
     }
 
     /// Open a logical channel on a pooled session: atomically reserve a
@@ -726,40 +772,36 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     /// before the open starts. A session that dies mid-open is retired
     /// and the open retried once on a fresh session; protocol refusals
     /// and auth errors ([`OpenError::Refused`]) are returned as-is.
-    pub async fn open_with<T, D, DFut, O, OFut>(
-        &self,
-        key: &str,
-        dial: D,
-        open: O,
-    ) -> anyhow::Result<T>
+    pub async fn open_with<T, D, DFut, O, OFut>(&self, dial: D, open: O) -> anyhow::Result<T>
     where
         D: FnOnce() -> DFut + Clone + Send + 'static,
-        DFut: std::future::Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
+        DFut: Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
         O: Fn(Arc<S>, SessionPermit<S>) -> OFut,
-        OFut: std::future::Future<Output = Result<T, OpenError>>,
+        OFut: Future<Output = Result<T, OpenError>>,
     {
         let mut last_err: Option<anyhow::Error> = None;
         for _attempt in 0..2 {
-            let session = self.offer(key, dial.clone()).await?;
+            let session = self.offer(dial.clone()).await?;
             let Some(permit) = session.try_reserve() else {
-                if session.state() != SessionState::Active {
-                    // Draining/closed between offer and reserve: prune and
-                    // retry — the pool dials a fresh session.
-                    self.invalidate(key, &session);
+                if session.state() == SessionState::Closed {
+                    self.invalidate(&session);
                 }
-                // Saturated between offer and reserve: the session stays —
-                // it is healthy and its streams are alive, killing it
-                // would nuke up to a full session of live traffic (the
-                // "full-capacity false kill"). Retry instead: offer picks
-                // another session, dials a new one, or backs off at the cap.
+                // Active means capacity raced us; Draining means GOAWAY or
+                // protocol exhaustion raced us. Both retain live streams and
+                // must stay tracked while the next attempt finds a carrier.
                 last_err = Some(anyhow!("session has no stream capacity"));
                 continue;
             };
+            let permit = permit.with_capacity_notify(Arc::clone(&self.capacity_notify));
             match open(Arc::clone(&session), permit).await {
                 Ok(t) => return Ok(t),
                 Err(OpenError::Refused(e)) => return Err(e),
+                Err(OpenError::Draining(e)) => {
+                    session.begin_drain();
+                    last_err = Some(e);
+                }
                 Err(OpenError::Session(e)) => {
-                    self.invalidate(key, &session);
+                    self.invalidate(&session);
                     last_err = Some(e);
                 }
             }
@@ -773,52 +815,40 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
     /// its demux task holds it (and its TCP connection) open forever.
     /// Over-cap entries are transient; the janitor reaps them when idle.
     /// After shutdown the session is closed instead of inserted.
-    #[allow(dead_code)] // test pools insert externally-established sessions
-    pub fn insert(&self, key: &str, session: &Arc<S>) {
+    #[cfg(test)]
+    pub fn insert(&self, session: &Arc<S>) {
         if self.state() != PoolState::Running {
             session.close();
             return;
         }
-        let mut keys = self.keys.lock();
+        let mut pool = self.pool.lock();
         // Re-check under the registration lock: shutdown marks terminal
-        // before draining this map, so a late dial cannot repopulate it.
+        // before draining the pool, so a late dial cannot repopulate it.
         if self.state() != PoolState::Running {
-            drop(keys);
+            drop(pool);
             session.close();
             return;
         }
-        let pool = keys.entry(key.to_string()).or_default();
         pool.sessions.retain(|s| !s.is_closed());
         pool.sessions.push(Arc::clone(session));
     }
 
-    /// Current metrics snapshot across all keys.
-    // Used by the clash API once pools are wired into it.
-    #[allow(dead_code)]
+    /// Current metrics snapshot.
+    #[cfg(test)]
     pub fn metrics(&self) -> PoolMetrics {
-        let keys = self.keys.lock();
         PoolMetrics {
-            keys: keys.len(),
-            sessions: keys.values().map(|p| p.sessions.len()).sum(),
-            active_streams: keys
-                .values()
-                .flat_map(|p| p.sessions.iter())
-                .map(|s| s.active_streams())
-                .sum(),
-            dial_failures: self.dial_failures_total.load(Ordering::Relaxed) as u64,
+            sessions: self.pool.lock().sessions.len(),
         }
     }
 
     async fn run_janitor<F, Fut>(
         self: Arc<Self>,
-        key: String,
-        min_idle: usize,
         idle_timeout: Duration,
         prewarm: F,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) where
         F: Fn() -> Fut + Send + Sync + Clone + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
     {
         if *shutdown_rx.borrow() || self.state() != PoolState::Running {
             return;
@@ -840,18 +870,18 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             }
             let now = Instant::now();
             let idle_to_close = {
-                let mut keys = self.keys.lock();
+                let mut pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     return;
                 }
-                let Some(kp) = keys.get_mut(&key) else {
-                    return;
-                };
-                kp.sessions.retain(|s| !s.is_closed());
-                let live: Vec<Arc<S>> = kp.sessions.clone();
+                pool.sessions.retain(|s| !s.is_closed());
+                let live: Vec<Arc<S>> = pool.sessions.clone();
                 let mut to_close = Vec::new();
                 idle_since.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
                 drain_at.retain(|ptr, _| live.iter().any(|s| Arc::as_ptr(s) as usize == *ptr));
+                let min_idle = pool
+                    .base_min_idle
+                    .max(if pool.warm_retained { 1 } else { 0 });
                 for s in &live {
                     let ptr = Arc::as_ptr(s) as usize;
                     // Max-age drain: stop taking new streams past the
@@ -883,22 +913,24 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 to_close
             };
             for s in &idle_to_close {
-                self.invalidate(&key, s);
+                self.invalidate(s);
             }
-            // Prewarm to min_idle only while the registered key is live.
-            let current = {
-                let keys = self.keys.lock();
+            // Prewarm to the explicit or runtime-pinned floor while the pool
+            // remains live.
+            let (current, min_idle) = {
+                let pool = self.pool.lock();
                 if self.state() != PoolState::Running {
                     return;
                 }
-                let Some(pool) = keys.get(&key) else {
-                    return;
-                };
-                pool.sessions.len()
+                (
+                    pool.sessions.len(),
+                    pool.base_min_idle
+                        .max(if pool.warm_retained { 1 } else { 0 }),
+                )
             };
             if current < min_idle
                 && let Ok(s) = self
-                    .offer(&key, {
+                    .offer({
                         let prewarm = prewarm.clone();
                         move || prewarm()
                     })
@@ -909,40 +941,36 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         }
     }
 
-    /// Start the per-key janitor (prune closed/expired, prewarm to
-    /// `min_idle`) once; subsequent calls are no-ops. `prewarm` dials a
-    /// fresh session and is only called when below `min_idle`.
-    /// `min_idle`/`idle_timeout` are per-key (node-level policies, e.g.
-    /// AnyTLS's node fields).
-    #[allow(dead_code)]
+    /// Start the pool janitor (prune closed/expired, prewarm to the explicit
+    /// or runtime-pinned floor) once; subsequent calls update the explicit
+    /// floor without spawning another task. `prewarm` dials a fresh session
+    /// only when the effective floor is not met.
     pub fn ensure_janitor<F, Fut>(
         self: &Arc<Self>,
-        key: &str,
         min_idle: usize,
         idle_timeout: Duration,
         prewarm: F,
     ) where
         F: Fn() -> Fut + Send + Sync + Clone + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
+        Fut: Future<Output = anyhow::Result<Arc<S>>> + Send + 'static,
     {
         if self.state() != PoolState::Running {
             return;
         }
         {
-            let mut keys = self.keys.lock();
+            let mut pool = self.pool.lock();
             if self.state() != PoolState::Running {
                 return;
             }
-            let pool = keys.entry(key.to_string()).or_default();
+            pool.base_min_idle = min_idle;
             if pool.janitor_running {
                 return;
             }
             pool.janitor_running = true;
         }
         let pool = Arc::clone(self);
-        let key = key.to_string();
         let shutdown_rx = self.shutdown_tx.subscribe();
-        tokio::spawn(pool.run_janitor(key, min_idle, idle_timeout, prewarm, shutdown_rx));
+        tokio::spawn(pool.run_janitor(idle_timeout, prewarm, shutdown_rx));
     }
 
     /// Retire the pool without cutting live streams. New offers, inserts,
@@ -966,14 +994,14 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // Dials and janitors observe this signal. A late dial verifies the
         // terminal state under the registration lock before publication.
         let (sessions, provisional) = {
-            let mut keys = self.keys.lock();
-            let mut sessions = Vec::new();
-            let mut provisional = Vec::new();
-            for pool in keys.values_mut() {
-                pool.dial_done = None;
-                sessions.extend(pool.sessions.iter().cloned());
-                provisional.extend(pool.provisional.drain().filter_map(|(_, session)| session));
-            }
+            let mut pool = self.pool.lock();
+            pool.dial_done = None;
+            let sessions = pool.sessions.clone();
+            let provisional = pool
+                .provisional
+                .drain()
+                .filter_map(|(_, session)| session)
+                .collect::<Vec<_>>();
             (sessions, provisional)
         };
         for session in provisional {
@@ -983,31 +1011,27 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             session.begin_drain();
         }
 
-        let keys = Arc::clone(&self.keys);
+        let pool = Arc::clone(&self.pool);
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
             loop {
                 let (to_close, empty) = {
-                    let mut keys = keys.lock();
+                    let mut pool = pool.lock();
                     let mut to_close = Vec::new();
-                    for pool in keys.values_mut() {
-                        pool.sessions.retain(|session| {
-                            if session.is_closed() {
-                                return false;
-                            }
-                            if session.active_streams() == 0 {
-                                to_close.push(Arc::clone(session));
-                                return false;
-                            }
-                            true
-                        });
-                    }
-                    keys.retain(|_, pool| {
-                        !pool.sessions.is_empty()
-                            || !pool.provisional.is_empty()
-                            || pool.dial_done.is_some()
+                    pool.sessions.retain(|session| {
+                        if session.is_closed() {
+                            return false;
+                        }
+                        if session.active_streams() == 0 {
+                            to_close.push(Arc::clone(session));
+                            return false;
+                        }
+                        true
                     });
-                    (to_close, keys.is_empty())
+                    let empty = pool.sessions.is_empty()
+                        && pool.provisional.is_empty()
+                        && pool.dial_done.is_none();
+                    (to_close, empty)
                 };
                 for session in to_close {
                     session.close();
@@ -1054,14 +1078,11 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         // Dials and janitors observe the terminal signal; terminal
         // registration checks close late dial results safely.
         let sessions: Vec<Arc<S>> = {
-            let mut keys = self.keys.lock();
-            keys.drain()
-                .flat_map(|(_, pool)| {
-                    pool.sessions
-                        .into_iter()
-                        .chain(pool.provisional.into_values().flatten())
-                })
-                .collect()
+            let mut pool = self.pool.lock();
+            pool.dial_done = None;
+            let mut sessions = std::mem::take(&mut pool.sessions);
+            sessions.extend(pool.provisional.drain().filter_map(|(_, session)| session));
+            sessions
         };
         for s in sessions {
             s.close();
@@ -1087,20 +1108,18 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
     /// cancellation close it before it can escape as a pooled session.
     pub fn attach(&mut self, session: &Arc<S>) -> anyhow::Result<()> {
         let attached = {
-            let mut keys = self.pool.keys.lock();
+            let mut pool = self.pool.pool.lock();
             if !self.active || self.pool.state() != PoolState::Running {
                 false
             } else {
-                keys.get_mut(&self.key)
-                    .and_then(|pool| pool.provisional.get_mut(&self.slot_id))
-                    .is_some_and(|slot| {
-                        if slot.is_some() {
-                            false
-                        } else {
-                            *slot = Some(Arc::clone(session));
-                            true
-                        }
-                    })
+                pool.provisional.get_mut(&self.slot_id).is_some_and(|slot| {
+                    if slot.is_some() {
+                        false
+                    } else {
+                        *slot = Some(Arc::clone(session));
+                        true
+                    }
+                })
             }
         };
         if attached {
@@ -1111,27 +1130,23 @@ impl<S: ManagedSession + 'static> DetachedSessionReservation<S> {
         }
     }
 
-    /// Promote the attached session exactly once into the same captured
-    /// pool/key. A terminal pool removes the slot and closes the session
-    /// instead of allowing a stale generation to repopulate it.
+    /// Promote the attached session exactly once into the captured pool. A
+    /// terminal pool removes the slot and closes the session instead of
+    /// allowing a stale generation to repopulate it.
     pub fn commit(mut self) -> anyhow::Result<Arc<S>> {
         let outcome = {
-            let mut keys = self.pool.keys.lock();
-            if let Some(pool) = keys.get_mut(&self.key) {
-                let session = pool.provisional.remove(&self.slot_id).flatten();
-                if self.pool.state() == PoolState::Running {
-                    if let Some(session) = session {
-                        pool.sessions.retain(|existing| !existing.is_closed());
-                        pool.sessions.push(Arc::clone(&session));
-                        Ok(session)
-                    } else {
-                        Err(None)
-                    }
+            let mut pool = self.pool.pool.lock();
+            let session = pool.provisional.remove(&self.slot_id).flatten();
+            if self.pool.state() == PoolState::Running {
+                if let Some(session) = session {
+                    pool.sessions.retain(|existing| !existing.is_closed());
+                    pool.sessions.push(Arc::clone(&session));
+                    Ok(session)
                 } else {
-                    Err(session)
+                    Err(None)
                 }
             } else {
-                Err(None)
+                Err(session)
             }
         };
         self.active = false;
@@ -1154,15 +1169,16 @@ impl<S: ManagedSession + 'static> Drop for DetachedSessionReservation<S> {
         }
         let session = self
             .pool
-            .keys
+            .pool
             .lock()
-            .get_mut(&self.key)
-            .and_then(|pool| pool.provisional.remove(&self.slot_id))
+            .provisional
+            .remove(&self.slot_id)
             .flatten();
         self.active = false;
         if let Some(session) = session {
             session.close();
         }
+        self.pool.capacity_notify.notify_one();
     }
 }
 
@@ -1268,10 +1284,10 @@ mod tests {
                 }
             }
         };
-        let s1 = pool.offer("k", dial).await.unwrap();
+        let s1 = pool.offer(dial).await.unwrap();
         let dials2 = Arc::clone(&dials);
         let s2 = pool
-            .offer("k", move || async move {
+            .offer(move || async move {
                 dials2.fetch_add(1, Ordering::Relaxed);
                 Ok(TestSession::new())
             })
@@ -1282,17 +1298,82 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn least_loaded_is_offered() {
+    async fn spread_sessions_fills_idle_capacity_before_multiplexing() {
         let pool = pool(SessionPoolConfig {
-            max_streams_per_session: 2,
+            max_sessions: 2,
+            spread_sessions: true,
             ..Default::default()
         });
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = |dials: Arc<AtomicUsize>| async move {
+            dials.fetch_add(1, Ordering::Relaxed);
+            Ok(TestSession::new())
+        };
+
+        let first = pool
+            .offer({
+                let dials = Arc::clone(&dials);
+                move || dial(dials)
+            })
+            .await
+            .unwrap();
+        first.streams.store(1, Ordering::Relaxed);
+        let second = pool
+            .offer({
+                let dials = Arc::clone(&dials);
+                move || dial(dials)
+            })
+            .await
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+
+        second.streams.store(2, Ordering::Relaxed);
+        let at_cap = pool
+            .offer({
+                let dials = Arc::clone(&dials);
+                move || dial(dials)
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &at_cap));
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spread_sessions_reuses_busy_session_when_extra_dial_fails() {
+        let pool = pool(SessionPoolConfig {
+            max_sessions: 2,
+            spread_sessions: true,
+            ..Default::default()
+        });
+        let first = pool
+            .offer(|| async { Ok(TestSession::new()) })
+            .await
+            .unwrap();
+        first.streams.store(1, Ordering::Relaxed);
+
+        let fallback = pool
+            .offer(|| async { anyhow::bail!("extra session unavailable") })
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(&first, &fallback));
+        assert!(!first.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn least_loaded_is_offered() {
+        let pool = Arc::new(pool(SessionPoolConfig {
+            max_streams_per_session: 2,
+            ..Default::default()
+        }));
         let dial_count = Arc::new(AtomicUsize::new(0));
-        let mk = |pool: &SessionPool<TestSession>, dials: Arc<AtomicUsize>| {
+        let mk = |pool: Arc<SessionPool<TestSession>>, dials: Arc<AtomicUsize>| {
             let d = Arc::clone(&dials);
-            let pool = pool.clone();
             async move {
-                pool.offer("k", move || async move {
+                pool.offer(move || async move {
                     d.fetch_add(1, Ordering::Relaxed);
                     Ok(TestSession::new())
                 })
@@ -1300,81 +1381,155 @@ mod tests {
                 .unwrap()
             }
         };
-        let s1 = mk(&pool, Arc::clone(&dial_count)).await;
+        let s1 = mk(Arc::clone(&pool), Arc::clone(&dial_count)).await;
         s1.streams.store(2, Ordering::Relaxed); // saturated
-        let s2 = mk(&pool, Arc::clone(&dial_count)).await; // dials again
+        let s2 = mk(Arc::clone(&pool), Arc::clone(&dial_count)).await; // dials again
         assert!(!Arc::ptr_eq(&s1, &s2));
         s1.streams.store(1, Ordering::Relaxed);
         s2.streams.store(3, Ordering::Relaxed); // over cap
-        let s3 = mk(&pool, Arc::clone(&dial_count)).await;
+        let s3 = mk(Arc::clone(&pool), Arc::clone(&dial_count)).await;
         assert!(Arc::ptr_eq(&s1, &s3), "least-loaded below cap wins");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn saturated_session_is_not_killed() {
-        // "full-capacity false kill": a session that momentarily reports
-        // no stream capacity must be RETRIED, never closed — its streams
-        // are still live.
-        #[derive(Debug)]
-        struct CappedSession {
-            closed: AtomicBool,
-            sem: Arc<tokio::sync::Semaphore>,
-        }
-        impl ManagedSession for CappedSession {
-            fn active_streams(&self) -> usize {
-                0
-            }
-            fn is_closed(&self) -> bool {
-                self.closed.load(Ordering::Relaxed)
-            }
-            fn close(&self) {
-                self.closed.store(true, Ordering::Relaxed);
-            }
-            fn try_reserve(self: &Arc<Self>) -> Option<SessionPermit<Self>> {
-                if self.is_closed() {
-                    return None;
-                }
-                let p = Arc::clone(&self.sem).try_acquire_owned().ok()?;
-                Some(SessionPermit::new(Arc::clone(self), p))
-            }
-        }
-
-        let pool = SessionPool::<CappedSession>::new(SessionPoolConfig {
+    async fn saturated_session_wakes_when_its_permit_is_released() {
+        let pool = Arc::new(SessionPool::new(SessionPoolConfig {
             max_sessions: 1,
+            max_streams_per_session: 1,
+            janitor_interval: Duration::from_secs(30),
+            ..Default::default()
+        }));
+        let session = ReservedTestSession::new(1);
+        pool.insert(&session);
+        let held = pool
+            .open_with(
+                || async { anyhow::bail!("no fresh dial expected") },
+                |_session, permit| async { Ok::<_, OpenError>(permit) },
+            )
+            .await
+            .unwrap();
+
+        let blocked = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.open_with(
+                    || async { anyhow::bail!("no fresh dial expected") },
+                    |_session, _permit| async { Ok::<_, OpenError>(()) },
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!blocked.is_finished());
+        assert!(!session.is_closed());
+
+        drop(held);
+        tokio::time::timeout(Duration::from_millis(100), blocked)
+            .await
+            .expect("released stream capacity did not wake the waiter")
+            .unwrap()
+            .unwrap();
+        assert!(!session.is_closed());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn draining_sessions_do_not_block_a_replacement_dial() {
+        let pool = SessionPool::new(SessionPoolConfig {
+            max_sessions: 2,
             ..Default::default()
         });
-        let session = Arc::new(CappedSession {
-            closed: AtomicBool::new(false),
-            sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        let first = TestSession::new();
+        let second = TestSession::new();
+        for session in [&first, &second] {
+            session.streams.store(1, Ordering::Relaxed);
+            session.begin_drain();
+            pool.insert(session);
+        }
+
+        let replacement = tokio::time::timeout(
+            Duration::from_millis(100),
+            pool.offer(|| async { Ok(TestSession::new()) }),
+        )
+        .await
+        .expect("draining carriers consumed the replacement slots")
+        .unwrap();
+
+        assert_eq!(replacement.state(), SessionState::Active);
+        assert_eq!(pool.metrics().sessions, 3);
+        assert!(!first.is_closed());
+        assert!(!second.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_reservation_drain_does_not_close_live_session() {
+        #[derive(Debug)]
+        struct DrainOnReserveSession {
+            state: AtomicUsize,
+            drain_once: AtomicBool,
+            permits: Arc<tokio::sync::Semaphore>,
+        }
+
+        impl DrainOnReserveSession {
+            fn new(drain_once: bool) -> Arc<Self> {
+                Arc::new(Self {
+                    state: AtomicUsize::new(0),
+                    drain_once: AtomicBool::new(drain_once),
+                    permits: Arc::new(tokio::sync::Semaphore::new(1)),
+                })
+            }
+        }
+
+        impl ManagedSession for DrainOnReserveSession {
+            fn active_streams(&self) -> usize {
+                1 - self.permits.available_permits()
+            }
+
+            fn is_closed(&self) -> bool {
+                self.state.load(Ordering::Acquire) == 2
+            }
+
+            fn close(&self) {
+                self.state.store(2, Ordering::Release);
+            }
+
+            fn state(&self) -> SessionState {
+                match self.state.load(Ordering::Acquire) {
+                    0 => SessionState::Active,
+                    1 => SessionState::Draining,
+                    _ => SessionState::Closed,
+                }
+            }
+
+            fn try_reserve(self: &Arc<Self>) -> Option<SessionPermit<Self>> {
+                if self.drain_once.swap(false, Ordering::AcqRel) {
+                    self.state.store(1, Ordering::Release);
+                    return None;
+                }
+                if self.state() != SessionState::Active {
+                    return None;
+                }
+                let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+                Some(SessionPermit::new(Arc::clone(self), permit))
+            }
+        }
+
+        let pool = SessionPool::new(SessionPoolConfig {
+            max_sessions: 2,
+            max_streams_per_session: 1,
+            ..Default::default()
         });
-        // Saturate the only stream slot.
-        let held = Arc::clone(&session.sem).acquire_owned().await.unwrap();
-        pool.insert("k", &session);
+        let draining = DrainOnReserveSession::new(true);
+        pool.insert(&draining);
 
-        // open_with must fail (only one session, saturated) but must NOT
-        // close the session.
-        let r = pool
-            .open_with(
-                "k",
-                || async { anyhow::bail!("no fresh dial expected") },
-                |_s, _p| async { Ok::<_, OpenError>(()) },
-            )
-            .await;
-        assert!(r.is_err(), "saturated pool must error after retries");
-        assert!(
-            !session.is_closed(),
-            "a saturated-but-healthy session must not be closed"
-        );
-        drop(held);
-
-        // Capacity frees up: the next open succeeds on the same session.
         pool.open_with(
-            "k",
-            || async { anyhow::bail!("no dial needed") },
-            |_s, _p| async { Ok::<_, OpenError>(()) },
+            || async { Ok(DrainOnReserveSession::new(false)) },
+            |_session, _permit| async { Ok::<_, OpenError>(()) },
         )
         .await
         .unwrap();
+
+        assert_eq!(draining.state(), SessionState::Draining);
+        assert!(!draining.is_closed());
+        assert_eq!(pool.metrics().sessions, 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1385,10 +1540,10 @@ mod tests {
         });
         let s1 = TestSession::new();
         let s2 = TestSession::new();
-        pool.insert("k", &s1);
-        pool.insert("k", &s2); // over the cap: must still be tracked
+        pool.insert(&s1);
+        pool.insert(&s2); // over the cap: must still be tracked
         let offered = pool
-            .offer("k", || async { unreachable!("no dial needed") })
+            .offer(|| async { unreachable!("no dial needed") })
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&offered, &s1) || Arc::ptr_eq(&offered, &s2));
@@ -1405,7 +1560,7 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<Arc<TestSession>>();
         let p1 = Arc::clone(&pool);
         let leader = tokio::spawn(async move {
-            p1.offer("k", move || async move {
+            p1.offer(move || async move {
                 let s: anyhow::Result<Arc<TestSession>> = Ok(rx.await.expect("trigger"));
                 s
             })
@@ -1418,7 +1573,7 @@ mod tests {
         let d = Arc::clone(&dials);
         let p2 = Arc::clone(&pool);
         let waiter = tokio::spawn(async move {
-            p2.offer("k", move || async move {
+            p2.offer(move || async move {
                 d.fetch_add(1, Ordering::Relaxed);
                 Ok(TestSession::new())
             })
@@ -1437,8 +1592,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!session.is_closed());
-        assert!(pool.keys.lock().get("k").unwrap().dial_done.is_none());
-        assert_eq!(pool.keys.lock().get("k").unwrap().dial_failures, 0);
+        assert!(pool.pool.lock().dial_done.is_none());
+        assert_eq!(pool.pool.lock().dial_failures, 0);
     }
 
     /// v2: a panicking dial surfaces as an internal failure to every
@@ -1449,7 +1604,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let a = Arc::clone(&attempts);
         let result = pool
-            .offer("k", move || {
+            .offer(move || {
                 let n = a.fetch_add(1, Ordering::Relaxed);
                 async move {
                     if n == 0 {
@@ -1462,12 +1617,12 @@ mod tests {
             .await;
         assert!(result.is_err(), "panicking dial surfaces as failure");
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
-        assert!(pool.keys.lock().get("k").unwrap().dial_done.is_none());
+        assert!(pool.pool.lock().dial_done.is_none());
         // Past the short backoff, a fresh offer re-dials and succeeds.
         tokio::time::sleep(Duration::from_secs(2)).await;
         let a2 = Arc::clone(&attempts);
         let session = pool
-            .offer("k", move || {
+            .offer(move || {
                 a2.fetch_add(1, Ordering::Relaxed);
                 async { Ok(TestSession::new()) }
             })
@@ -1483,14 +1638,14 @@ mod tests {
         let pool = Arc::new(pool(SessionPoolConfig::default()));
         let p1 = Arc::clone(&pool);
         let leader = tokio::spawn(async move {
-            p1.offer("k", || async {
+            p1.offer(|| async {
                 futures_util::future::pending::<anyhow::Result<Arc<TestSession>>>().await
             })
             .await
         });
         let p2 = Arc::clone(&pool);
         let waiter =
-            tokio::spawn(async move { p2.offer("k", || async { Ok(TestSession::new()) }).await });
+            tokio::spawn(async move { p2.offer(|| async { Ok(TestSession::new()) }).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
         pool.shutdown();
         assert!(waiter.await.unwrap().is_err(), "waiter must see PoolClosed");
@@ -1500,19 +1655,19 @@ mod tests {
         );
         pool.shutdown(); // idempotent
         assert!(
-            pool.offer("k", || async { Ok(TestSession::new()) })
+            pool.offer(|| async { Ok(TestSession::new()) })
                 .await
                 .is_err(),
             "offers stay rejected after shutdown"
         );
         let s = TestSession::new();
-        pool.insert("k", &s);
+        pool.insert(&s);
         assert!(
             s.closed.load(Ordering::Relaxed),
             "insert after shutdown closes the session"
         );
         assert!(
-            !pool.has_usable_session("k"),
+            !pool.has_usable_session(),
             "a shutdown pool cannot retain a late session insertion"
         );
     }
@@ -1525,7 +1680,7 @@ mod tests {
         }));
         let prewarm_calls = Arc::new(AtomicUsize::new(0));
         pool.shutdown();
-        pool.ensure_janitor("k", 1, Duration::from_secs(60), {
+        pool.ensure_janitor(1, Duration::from_secs(60), {
             let prewarm_calls = Arc::clone(&prewarm_calls);
             move || {
                 let prewarm_calls = Arc::clone(&prewarm_calls);
@@ -1536,20 +1691,23 @@ mod tests {
             }
         });
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(pool.keys.lock().is_empty());
+        assert!({
+            let pool = pool.pool.lock();
+            pool.sessions.is_empty()
+                && pool.provisional.is_empty()
+                && pool.dial_done.is_none()
+                && !pool.janitor_running
+        });
         assert_eq!(prewarm_calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shutdown_before_first_janitor_poll_exits_without_recreating_key() {
+    async fn shutdown_before_first_janitor_poll_exits_without_mutating_pool() {
         let pool = Arc::new(pool(SessionPoolConfig {
             janitor_interval: Duration::from_secs(1),
             ..Default::default()
         }));
-        {
-            let mut keys = pool.keys.lock();
-            keys.entry("k".to_string()).or_default().janitor_running = true;
-        }
+        pool.pool.lock().janitor_running = true;
         let _shutdown_listener = pool.shutdown_tx.subscribe();
         pool.shutdown();
         let shutdown_rx = pool.shutdown_tx.subscribe();
@@ -1559,8 +1717,6 @@ mod tests {
         );
         let prewarm_calls = Arc::new(AtomicUsize::new(0));
         let janitor = tokio::spawn(Arc::clone(&pool).run_janitor(
-            "k".to_string(),
-            1,
             Duration::from_secs(60),
             {
                 let prewarm_calls = Arc::clone(&prewarm_calls);
@@ -1582,10 +1738,39 @@ mod tests {
             "terminal janitor must exit on first poll"
         );
         assert!(
-            pool.keys.lock().is_empty(),
-            "terminal janitor must not recreate its key"
+            {
+                let pool = pool.pool.lock();
+                pool.sessions.is_empty() && pool.provisional.is_empty() && pool.dial_done.is_none()
+            },
+            "terminal janitor must not mutate its pool"
         );
         assert_eq!(prewarm_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_retention_pins_one_idle_session_until_release() {
+        let pool = Arc::new(pool(SessionPoolConfig {
+            janitor_interval: Duration::from_secs(1),
+            ..Default::default()
+        }));
+        pool.ensure_janitor(0, Duration::from_secs(2), || async {
+            unreachable!("a retained idle session already satisfies the floor")
+        });
+        let session = pool
+            .offer(|| async { Ok(TestSession::new()) })
+            .await
+            .unwrap();
+
+        pool.set_warm_retained(true);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!session.is_closed(), "warm ownership pins one idle session");
+
+        pool.set_warm_retained(false);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            session.is_closed(),
+            "unpin restores the configured zero floor"
+        );
     }
 
     /// v2 max-age: past the jittered deadline the session drains (no new
@@ -1597,11 +1782,11 @@ mod tests {
             janitor_interval: Duration::from_secs(5),
             ..Default::default()
         }));
-        pool.ensure_janitor("k", 0, Duration::from_secs(3600), || async {
+        pool.ensure_janitor(0, Duration::from_secs(3600), || async {
             unreachable!("no prewarm")
         });
         let session = pool
-            .offer("k", || async { Ok(TestSession::new()) })
+            .offer(|| async { Ok(TestSession::new()) })
             .await
             .unwrap();
         assert_eq!(session.state(), SessionState::Active);
@@ -1626,7 +1811,7 @@ mod tests {
             let pool = Arc::clone(&pool);
             let dials = Arc::clone(&dials);
             handles.push(tokio::spawn(async move {
-                pool.offer("k", move || async move {
+                pool.offer(move || async move {
                     dials.fetch_add(1, Ordering::Relaxed);
                     // Hold the in-flight dial so the others must wait.
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1658,10 +1843,10 @@ mod tests {
         });
         let fail = || async { anyhow::bail!("boom") };
         let start = Instant::now();
-        assert!(pool.offer::<fn() -> _, _>("k", fail).await.is_err());
+        assert!(pool.offer::<fn() -> _, _>(fail).await.is_err());
         assert_eq!(start.elapsed(), Duration::ZERO);
         // Second attempt waits out the backoff before re-dialing.
-        assert!(pool.offer::<fn() -> _, _>("k", fail).await.is_err());
+        assert!(pool.offer::<fn() -> _, _>(fail).await.is_err());
         assert!(start.elapsed() >= Duration::from_secs(10));
     }
 
@@ -1669,14 +1854,14 @@ mod tests {
     async fn closed_sessions_are_pruned() {
         let pool = pool(SessionPoolConfig::default());
         let s1 = pool
-            .offer("k", || async { Ok(TestSession::new()) })
+            .offer(|| async { Ok(TestSession::new()) })
             .await
             .unwrap();
-        pool.invalidate("k", &s1);
+        pool.invalidate(&s1);
         let dials = Arc::new(AtomicUsize::new(0));
         let d = Arc::clone(&dials);
         let s2 = pool
-            .offer("k", move || {
+            .offer(move || {
                 let d = Arc::clone(&d);
                 async move {
                     d.fetch_add(1, Ordering::Relaxed);
@@ -1693,7 +1878,7 @@ mod tests {
     async fn shutdown_closes_everything() {
         let pool = pool(SessionPoolConfig::default());
         let s = pool
-            .offer("k", || async { Ok(TestSession::new()) })
+            .offer(|| async { Ok(TestSession::new()) })
             .await
             .unwrap();
         pool.shutdown();
@@ -1705,7 +1890,7 @@ mod tests {
     async fn retirement_rejects_new_work_but_drains_live_sessions() {
         let pool = pool(SessionPoolConfig::default());
         let session = pool
-            .offer("k", || async { Ok(TestSession::new()) })
+            .offer(|| async { Ok(TestSession::new()) })
             .await
             .unwrap();
         session.streams.store(1, Ordering::Relaxed);
@@ -1718,7 +1903,7 @@ mod tests {
             "retirement must preserve live streams"
         );
         assert!(
-            pool.offer("k", || async { Ok(TestSession::new()) })
+            pool.offer(|| async { Ok(TestSession::new()) })
                 .await
                 .is_err(),
             "retired pools must reject new sessions"
@@ -1735,7 +1920,7 @@ mod tests {
     async fn shutdown_after_retirement_force_closes_live_sessions() {
         let pool = pool(SessionPoolConfig::default());
         let session = pool
-            .offer("k", || async { Ok(TestSession::new()) })
+            .offer(|| async { Ok(TestSession::new()) })
             .await
             .unwrap();
         session.streams.store(1, Ordering::Relaxed);
@@ -1761,7 +1946,7 @@ mod tests {
             let pool = Arc::clone(&pool);
             let entered = Arc::clone(&entered);
             async move {
-                let _reservation = match pool.checkout_speculative("k").await.unwrap() {
+                let _reservation = match pool.checkout_speculative().await.unwrap() {
                     SpeculativeCheckout::Detached(reservation) => reservation,
                     SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
                 };
@@ -1770,15 +1955,12 @@ mod tests {
             }
         });
         entered.notified().await;
-        assert_eq!(pool.keys.lock().get("k").unwrap().provisional.len(), 1);
+        assert_eq!(pool.pool.lock().provisional.len(), 1);
 
         task.abort();
         let _ = task.await;
         assert!(
-            pool.keys
-                .lock()
-                .get("k")
-                .is_none_or(|key| key.provisional.is_empty()),
+            pool.pool.lock().provisional.is_empty(),
             "aborting a caller-owned dial must release its provisional slot"
         );
     }
@@ -1786,7 +1968,7 @@ mod tests {
     #[tokio::test]
     async fn detached_checkout_shutdown_closes_attached_session_and_rejects_commit() {
         let pool = Arc::new(pool(SessionPoolConfig::default()));
-        let mut reservation = match pool.checkout_speculative("k").await.unwrap() {
+        let mut reservation = match pool.checkout_speculative().await.unwrap() {
             SpeculativeCheckout::Detached(reservation) => reservation,
             SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
         };
@@ -1813,7 +1995,7 @@ mod tests {
             janitor_interval: Duration::from_millis(1),
             ..Default::default()
         }));
-        let reservation = match pool.checkout_speculative("k").await.unwrap() {
+        let reservation = match pool.checkout_speculative().await.unwrap() {
             SpeculativeCheckout::Detached(reservation) => reservation,
             SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
         };
@@ -1822,7 +2004,7 @@ mod tests {
             let pool = Arc::clone(&pool);
             let dials = Arc::clone(&dials);
             async move {
-                pool.offer("k", move || async move {
+                pool.offer(move || async move {
                     dials.fetch_add(1, Ordering::Relaxed);
                     Ok(TestSession::new())
                 })
@@ -1849,7 +2031,7 @@ mod tests {
     #[tokio::test]
     async fn detached_commit_inserts_once_into_the_captured_pool() {
         let pool = Arc::new(pool(SessionPoolConfig::default()));
-        let mut reservation = match pool.checkout_speculative("k").await.unwrap() {
+        let mut reservation = match pool.checkout_speculative().await.unwrap() {
             SpeculativeCheckout::Detached(reservation) => reservation,
             SpeculativeCheckout::Shared { .. } => panic!("empty pool cannot be shared"),
         };
@@ -1859,11 +2041,9 @@ mod tests {
 
         assert!(Arc::ptr_eq(&session, &committed));
         assert_eq!(pool.metrics().sessions, 1);
-        assert!(pool.keys.lock().get("k").unwrap().provisional.is_empty());
+        assert!(pool.pool.lock().provisional.is_empty());
         let offered = pool
-            .offer("k", || async {
-                unreachable!("committed session must be reused")
-            })
+            .offer(|| async { unreachable!("committed session must be reused") })
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&committed, &offered));
@@ -1878,12 +2058,12 @@ mod tests {
     async fn shared_checkout_reserves_its_stream_permit_atomically() {
         let pool = Arc::new(SessionPool::new(SessionPoolConfig {
             max_sessions: 1,
-            janitor_interval: Duration::from_millis(1),
+            janitor_interval: Duration::from_secs(30),
             ..Default::default()
         }));
         let session = ReservedTestSession::new(1);
-        pool.insert("k", &session);
-        let permit = match pool.checkout_speculative("k").await.unwrap() {
+        pool.insert(&session);
+        let permit = match pool.checkout_speculative().await.unwrap() {
             SpeculativeCheckout::Shared {
                 session: checked,
                 permit,
@@ -1897,7 +2077,7 @@ mod tests {
 
         let blocked = tokio::spawn({
             let pool = Arc::clone(&pool);
-            async move { pool.checkout_speculative("k").await }
+            async move { pool.checkout_speculative().await }
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(
@@ -1905,7 +2085,7 @@ mod tests {
             "the occupied shared stream slot must not be offered twice"
         );
         drop(permit);
-        let next = tokio::time::timeout(Duration::from_secs(1), blocked)
+        let next = tokio::time::timeout(Duration::from_millis(100), blocked)
             .await
             .expect("second checkout did not observe released stream capacity")
             .unwrap()

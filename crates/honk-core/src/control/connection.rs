@@ -1,8 +1,9 @@
 use super::udp_dial::{UdpPrepare, UdpStaggerCallbacks, prepare_udp_plan};
 use super::*;
 use crate::control::udp_endpoint::{UdpEndpoint, UdpInitLease};
-use crate::group::SelectionPlanMode;
+use crate::group::{SelectionNetwork, SelectionPlanMode};
 use honk_config::types::NodeProtocol;
+use std::collections::{HashMap, HashSet};
 
 /// Result from the eBPF routing handoff map lookup.
 #[derive(Debug, Clone)]
@@ -10,10 +11,26 @@ struct HandoffResult {
     outbound: u8,
     mark: u32,
     must: u8,
+    decision_token: u32,
     dscp: u8,
     mac: [u8; 6],
     pname: [u8; 16],
     pid: u32,
+}
+
+impl From<RoutingHandoffEntry> for HandoffResult {
+    fn from(entry: RoutingHandoffEntry) -> Self {
+        Self {
+            outbound: entry.result.outbound,
+            mark: entry.result.mark,
+            must: entry.result.must,
+            decision_token: entry.result.decision_token,
+            dscp: entry.result.dscp,
+            mac: entry.result.mac,
+            pname: entry.result.pname,
+            pid: entry.result.pid,
+        }
+    }
 }
 
 impl HandoffResult {
@@ -64,6 +81,180 @@ impl HandoffResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct TcpFlowKey {
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    l4proto: u8,
+}
+
+impl TcpFlowKey {
+    pub(super) fn from_tuples(tuples: &TuplesKey) -> Self {
+        Self {
+            src_ip: *tuples.src_ip.as_bytes(),
+            dst_ip: *tuples.dst_ip.as_bytes(),
+            src_port: tuples.src_port,
+            dst_port: tuples.dst_port,
+            l4proto: tuples.l4proto,
+        }
+    }
+
+    pub(super) fn from_redirect(tuple: &RedirectTuple) -> Self {
+        Self {
+            src_ip: *tuple.src_ip.as_bytes(),
+            dst_ip: *tuple.dst_ip.as_bytes(),
+            src_port: tuple.src_port,
+            dst_port: tuple.dst_port,
+            l4proto: tuple.l4proto,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TcpFlowPins {
+    inner: parking_lot::Mutex<HashMap<TcpFlowKey, usize>>,
+}
+
+impl TcpFlowPins {
+    fn retain(&self, key: TcpFlowKey) {
+        *self.inner.lock().entry(key).or_default() += 1;
+    }
+
+    fn release(&self, key: TcpFlowKey) -> Option<bool> {
+        let mut pins = self.inner.lock();
+        let owners = pins.get_mut(&key)?;
+        if *owners > 1 {
+            *owners -= 1;
+            Some(false)
+        } else {
+            pins.remove(&key);
+            Some(true)
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> HashSet<TcpFlowKey> {
+        self.inner.lock().keys().copied().collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn retain_for_test(&self, key: TcpFlowKey) {
+        self.retain(key);
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_for_test(&self, key: TcpFlowKey) -> Option<bool> {
+        self.release(key)
+    }
+}
+
+struct TcpFlowGuard {
+    stream: TcpStream,
+    tuples: TuplesKey,
+    pin_key: Option<TcpFlowKey>,
+    pins: Arc<TcpFlowPins>,
+    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+    tracker: Arc<ConnectionTracker>,
+    tracker_id: Option<String>,
+}
+
+impl TcpFlowGuard {
+    fn new(
+        stream: TcpStream,
+        tuples: TuplesKey,
+        pins: Arc<TcpFlowPins>,
+        ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+        tracker: Arc<ConnectionTracker>,
+    ) -> Self {
+        let pin_key = TcpFlowKey::from_tuples(&tuples);
+        pins.retain(pin_key);
+        Self {
+            stream,
+            tuples,
+            pin_key: Some(pin_key),
+            pins,
+            ebpf,
+            tracker,
+            tracker_id: None,
+        }
+    }
+
+    fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    fn track(&mut self, entry: crate::connection_tracker::ConnectionEntry) {
+        assert!(
+            self.tracker_id.is_none(),
+            "TCP flow tracker attached more than once"
+        );
+        self.tracker_id = Some(self.tracker.register(entry));
+    }
+
+    fn untrack(&mut self) {
+        if let Some(id) = self.tracker_id.take() {
+            self.tracker.remove(&id);
+        }
+    }
+
+    fn release_pin(&mut self) -> Option<bool> {
+        let key = self.pin_key.take()?;
+        match self.pins.release(key) {
+            Some(last_owner) => Some(last_owner),
+            None => {
+                error!(?key, "TCP flow pin release found no owner");
+                None
+            }
+        }
+    }
+
+    async fn retire(mut self) {
+        self.untrack();
+        let now_ns = match super::janitor::monotonic_now_ns() {
+            Ok(now_ns) => now_ns,
+            Err(error) => {
+                error!(%error, "TCP flow retirement could not read monotonic clock");
+                return;
+            }
+        };
+        let retire_cutoff_ns = now_ns.saturating_sub(1);
+        let ebpf = Arc::clone(&self.ebpf);
+        let mut backend = ebpf.write().await;
+        if self.release_pin() != Some(true) {
+            return;
+        }
+
+        let current = match backend.tcp_conn_state_lookup(&self.tuples) {
+            Ok(Some(current)) => current,
+            Ok(None) => return,
+            Err(error) => {
+                error!(%error, ?self.tuples, "TCP flow retirement lookup failed");
+                return;
+            }
+        };
+        match backend.conn_state_remove_if_unchanged(&[(self.tuples, current)], retire_cutoff_ns) {
+            Ok(removed) => {
+                if removed != 0 {
+                    crate::ebpf::USERSPACE_CONN_STATE_DELETES
+                        .fetch_add(removed, std::sync::atomic::Ordering::Relaxed);
+                }
+                debug!(removed, ?self.tuples, "TCP flow conn-state retired");
+            }
+            Err(error) => {
+                error!(%error, ?self.tuples, "TCP flow conditional retirement failed");
+            }
+        }
+    }
+}
+
+impl Drop for TcpFlowGuard {
+    fn drop(&mut self) {
+        self.untrack();
+        self.release_pin();
+    }
+}
+
 const COLD_URLTEST_STAGGER: Duration = Duration::from_millis(200);
 
 /// Wait until this candidate's absolute cold-URLTest release offset. The
@@ -73,6 +264,13 @@ async fn wait_for_cold_urltest_release(index: usize) {
     if index != 0 {
         tokio::time::sleep(COLD_URLTEST_STAGGER.saturating_mul(index as u32)).await;
     }
+}
+fn connection_chains(mut selection_chain: Vec<String>, node_name: &str) -> Vec<String> {
+    if selection_chain.last().map(String::as_str) != Some(node_name) {
+        selection_chain.push(node_name.to_owned());
+    }
+    selection_chain.reverse();
+    selection_chain
 }
 
 pub(super) struct ConnectionGuard {
@@ -106,37 +304,17 @@ pub(super) struct ControlPlaneHandle {
     pub(super) stats: Arc<StatsManager>,
     pub(super) ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
     pub(super) udp_pool: Arc<UdpEndpointPool>,
+    #[cfg(feature = "ebpf")]
+    pub(super) pending_udp_verdicts: Option<Arc<crate::control::nfqueue::PendingUdpVerdicts>>,
     pub(super) tcp_sniff_neg_cache: Arc<crate::control::tcp_sniff::TcpSniffNegCache>,
     pub(super) sniffer_pool: Arc<crate::control::packet_sniffer::PacketSnifferPool>,
     pub(super) dns_controller: Arc<crate::control::dns_control::DnsController>,
     pub(super) alive_set: Arc<AliveDialerSet>,
     pub(super) connection_pool: Arc<ConnectionPool>,
     pub(super) connection_tracker: Arc<ConnectionTracker>,
+    pub(super) tcp_flow_pins: Arc<TcpFlowPins>,
     /// Shared clash mode state (None when the clash API is disabled).
     pub(super) mode_state: Option<crate::mode::SharedModeState>,
-    /// Drop-and-reinject UDP post-decision offload switch, resolved once at
-    /// startup.
-    pub(super) udp_post_decision_offload: bool,
-}
-
-/// Check whether a connected TCP stream is still alive via SO_ERROR.
-///
-/// Returns true if the socket is healthy (no pending error).
-pub(super) fn is_tcp_stream_alive(stream: &TcpStream) -> bool {
-    use std::os::unix::io::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let mut err: libc::c_int = 0;
-    let mut err_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    let ret = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_ERROR,
-            &mut err as *mut _ as *mut libc::c_void,
-            &mut err_len,
-        )
-    };
-    ret == 0 && err == 0
 }
 
 /// Build the eBPF conntrack key for a flow: IPs as 16-byte v4-mapped
@@ -177,34 +355,29 @@ pub(crate) fn build_tuples_key(
     key
 }
 
-/// Whether a fully-converged UDP flow decision may leave the userspace
-/// datapath via the per-flow offload bit.  Mirrors the mode semantics of the
-/// route-time offload policy (`DATAPATH_FLAG_OFFLOAD_*`): Rule — and
-/// clash-API-disabled, where no mode override ever applies — offloads a
-/// converged `direct` decision; Direct normalizes every
-/// non-`must`/non-`block` decision to `direct`, so the same condition
-/// covers it; Global keeps every non-`must` flow in userspace.  A proxied
-/// decision is never offloaded, and port 53 on either side is never
-/// offloaded: DNS hijack semantics depend on the DnsController seeing every
-/// packet (structurally, port-53 UDP has no conn_state to flag — this is
-/// the explicit guard that keeps it that way).
-pub(super) fn udp_post_decision_offload_allowed(
-    mode: Option<&crate::mode::ModeState>,
-    outbound_name: &str,
-    must: bool,
-    client_addr: SocketAddr,
-    original_dst: SocketAddr,
-) -> bool {
-    if outbound_name != "direct" {
-        return false;
+#[cfg(any(feature = "ebpf", test))]
+fn final_udp_rule_mark(routed_direct: bool, final_outbound: &str, routed_mark: u32) -> u32 {
+    if final_outbound == "direct" && !routed_direct {
+        0
+    } else {
+        routed_mark
     }
-    if original_dst.port() == 53 || client_addr.port() == 53 {
-        return false;
-    }
-    must || !mode.is_some_and(|state| state.is_global())
 }
 
 impl ControlPlaneHandle {
+    /// `/proc/<pid>/exe` is display-only enrichment. Never hold first-packet
+    /// delivery behind the blocking pool used to resolve it.
+    fn spawn_process_path_enrichment(&self, conn_id: String, handoff: Option<&HandoffResult>) {
+        let Some(handoff) = handoff.filter(|handoff| handoff.pid != 0).cloned() else {
+            return;
+        };
+        let tracker = Arc::clone(&self.connection_tracker);
+        tokio::spawn(async move {
+            if let Some(process_path) = handoff.process_path().await {
+                tracker.update_process_path(&conn_id, process_path);
+            }
+        });
+    }
     /// Look up the eBPF routing handoff entry for a connection, consuming it.
     ///
     /// Only a read lock is taken: `routing_handoff_take` performs raw bpf()
@@ -213,19 +386,71 @@ impl ControlPlaneHandle {
     /// backend (and its map fds) alive against `cleanup()`, which takes the
     /// write lock.
     async fn lookup_handoff(&self, tuples: &TuplesKey) -> Option<HandoffResult> {
-        let ebpf = self.ebpf.read().await;
-        let entry = ebpf.routing_handoff_take(tuples).ok().flatten();
-        drop(ebpf);
+        self.ebpf
+            .read()
+            .await
+            .routing_handoff_take(tuples)
+            .ok()
+            .flatten()
+            .map(Into::into)
+    }
 
-        entry.map(|entry| HandoffResult {
-            outbound: entry.result.outbound,
-            mark: entry.result.mark,
-            must: entry.result.must,
-            dscp: entry.result.dscp,
-            mac: entry.result.mac,
-            pname: entry.result.pname,
-            pid: entry.result.pid,
-        })
+    /// Staged UDP transitions consume their handoff atomically at commit, so
+    /// initialization may only inspect it. Legacy socket ingress keeps the
+    /// existing take-once behavior.
+    async fn lookup_udp_handoff(
+        &self,
+        tuples: &TuplesKey,
+        decision_token: u32,
+    ) -> anyhow::Result<Option<HandoffResult>> {
+        if decision_token == 0 {
+            return Ok(self.lookup_handoff(tuples).await);
+        }
+        let entry = self
+            .ebpf
+            .read()
+            .await
+            .routing_handoff_lookup(tuples)?
+            .ok_or_else(|| anyhow::anyhow!("staged UDP flow has no routing handoff"))?;
+        if entry.result.decision_token != decision_token {
+            anyhow::bail!(
+                "staged UDP handoff token mismatch: expected {}, found {}",
+                decision_token,
+                entry.result.decision_token
+            );
+        }
+        Ok(Some(entry.into()))
+    }
+
+    async fn adopt_tcp_flow(
+        &self,
+        stream: TcpStream,
+        tuples: TuplesKey,
+    ) -> anyhow::Result<(TcpFlowGuard, Option<HandoffResult>)> {
+        let backend = self.ebpf.read().await;
+        match backend.tcp_conn_state_lookup(&tuples) {
+            Ok(Some(_)) => {}
+            Ok(None) => anyhow::bail!("accepted TCP flow has no conn-state: {tuples:?}"),
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "accepted TCP flow conn-state lookup failed for {tuples:?}: {error}"
+                ));
+            }
+        }
+
+        let flow = TcpFlowGuard::new(
+            stream,
+            tuples,
+            Arc::clone(&self.tcp_flow_pins),
+            Arc::clone(&self.ebpf),
+            Arc::clone(&self.connection_tracker),
+        );
+        let handoff = backend
+            .routing_handoff_take(&tuples)
+            .ok()
+            .flatten()
+            .map(Into::into);
+        Ok((flow, handoff))
     }
 
     async fn outbound_index_to_name(&self, index: u8) -> String {
@@ -244,6 +469,26 @@ impl ControlPlaneHandle {
                     .get(user_idx as usize)
                     .map(|g| g.name.clone())
                     .unwrap_or_else(|| config.routing.default_outbound.clone())
+            }
+        }
+    }
+
+    #[cfg(feature = "ebpf")]
+    async fn outbound_name_to_index(&self, outbound_name: &str) -> u8 {
+        match outbound_name {
+            "direct" => OutboundIndex::Direct as u8,
+            "block" => OutboundIndex::Block as u8,
+            "must_rules" => OutboundIndex::MustRules as u8,
+            "control_plane_routing" => OutboundIndex::ControlPlaneRouting as u8,
+            _ => {
+                let config = self.config.read().await;
+                config
+                    .groups
+                    .iter()
+                    .position(|group| group.name == outbound_name)
+                    .and_then(|index| u8::try_from(index).ok())
+                    .and_then(|index| (OutboundIndex::UserBase as u8).checked_add(index))
+                    .unwrap_or(OutboundIndex::ControlPlaneRouting as u8)
             }
         }
     }
@@ -289,7 +534,7 @@ impl ControlPlaneHandle {
 
     pub(super) async fn serve_connection(
         &self,
-        mut stream: TcpStream,
+        stream: TcpStream,
         client_addr: SocketAddr,
     ) -> anyhow::Result<()> {
         debug!("TPROXY TCP connection from {}", client_addr);
@@ -325,15 +570,6 @@ impl ControlPlaneHandle {
             }
         };
         debug!("Original destination: {}", original_dst);
-
-        if let Ok(true) = self
-            .dns_controller
-            .handle_tcp_dns(&mut stream, client_addr, original_dst)
-            .await
-        {
-            return Ok(());
-        }
-
         let tuples = build_tuples_key(
             original_dst.ip(),
             original_dst.port(),
@@ -341,22 +577,30 @@ impl ControlPlaneHandle {
             client_addr.port(),
             6, // TCP
         );
+        let (mut flow, handoff) = self.adopt_tcp_flow(stream, tuples).await?;
 
-        let handoff = self.lookup_handoff(&tuples).await;
+        if let Ok(true) = self
+            .dns_controller
+            .handle_tcp_dns(flow.stream_mut(), client_addr, original_dst)
+            .await
+        {
+            return Ok(());
+        }
 
-        let dial_mode = {
+        let (dial_mode, connect_timeout, dns_resolve_timeout, overall_dial_timeout) = {
             let config = self.config.read().await;
-            config
-                .global
-                .dial_mode
-                .parse::<DialMode>()
-                .ok()
-                .unwrap_or(DialMode::DomainPlusPlus)
-        };
-
-        let connect_timeout = {
-            let config = self.config.read().await;
-            std::time::Duration::from_millis(config.global.connect_timeout_ms)
+            let connect_timeout_ms = config.global.connect_timeout_ms;
+            (
+                config
+                    .global
+                    .dial_mode
+                    .parse::<DialMode>()
+                    .ok()
+                    .unwrap_or(DialMode::DomainPlusPlus),
+                Duration::from_millis(connect_timeout_ms),
+                Duration::from_millis(config.global.dns_resolve_timeout_ms),
+                Duration::from_millis((connect_timeout_ms.max(1000) * 4).max(10000)),
+            )
         };
 
         // Skip sniffing if eBPF routing already decided with must flag
@@ -387,7 +631,7 @@ impl ControlPlaneHandle {
         let sniff_result = if skip_sniff {
             sniffing::SniffResult::unknown()
         } else {
-            sniffing::sniff_tcp(&mut stream).await
+            sniffing::sniff_tcp(flow.stream_mut()).await
         };
         let mut domain = sniff_result.domain.clone();
         if let Some(ref d) = domain {
@@ -432,49 +676,36 @@ impl ControlPlaneHandle {
             dscp: handoff.as_ref().map(|ho| ho.dscp),
         };
 
-        // Determine outbound: prefer eBPF handoff, fall back to userspace
-        // Router. `must` marks dae `(must)`-rule results (handoff must flag
-        // or a must-matched userspace rule) — final decisions exempt from
-        // the clash mode override below.
-        //
-        // Domain dial modes (domain / domain+ / domain++): an eBPF decision
-        // made without domain knowledge (e.g. fallback direct for an
-        // unlearned IP) is preliminary — once a domain is sniffed (and, in
-        // `domain` mode, verified), re-run the userspace router with it so
-        // domain rules apply.  must and block results stay final; only Ip
-        // mode takes the handoff decision as-is.
-        let reroute_by_sniffed_domain = !matches!(dial_mode, DialMode::Ip)
-            && domain.is_some()
-            && handoff
-                .as_ref()
-                .is_some_and(|ho| ho.must == 0 && ho.outbound != OutboundIndex::Block as u8);
-        let (outbound_name, must) = if let Some(ref ho) = handoff {
+        // prefer all 'direct' need handoff, even if in complex chain select 'direct' outbound
+        let reroute_by_sniffed_domain =
+            Self::should_reroute_sniffed_domain(dial_mode, domain.as_deref(), handoff.as_ref());
+        let (userspace_outbound, userspace_must, matched_rule) = {
+            let router = self.router.read().await;
+            match router.route_full(&conn_info) {
+                Some(matched) => (
+                    matched.outbound_name.to_owned(),
+                    matched.must,
+                    Some((
+                        matched.rule_type.to_owned(),
+                        matched.rule_payload.to_owned(),
+                    )),
+                ),
+                None => (router.default_outbound().to_owned(), false, None),
+            }
+        };
+        let (outbound_name, must) = if let Some(ho) = &handoff {
             debug!(
                 "eBPF handoff: outbound={}, mark=0x{:x}, dscp={}",
                 ho.outbound, ho.mark, ho.dscp
             );
             if ho.outbound == OutboundIndex::ControlPlaneRouting as u8 || reroute_by_sniffed_domain
             {
-                let router = self.router.read().await;
-                let (name, must) = router.route_with_must(&conn_info);
-                (name.to_string(), must)
+                (userspace_outbound, userspace_must)
             } else {
                 (self.outbound_index_to_name(ho.outbound).await, ho.must != 0)
             }
         } else {
-            let router = self.router.read().await;
-            let (name, must) = router.route_with_must(&conn_info);
-            (name.to_string(), must)
-        };
-
-        // Matched-rule identity for the /connections display. The userspace
-        // Router mirrors the eBPF-compiled rules, so this names eBPF-decided
-        // flows as well (display-only; the handoff decision above stands).
-        let matched_rule = {
-            let router = self.router.read().await;
-            router
-                .route_full(&conn_info)
-                .map(|m| (m.rule_type.to_string(), m.rule_payload.to_string()))
+            (userspace_outbound, userspace_must)
         };
 
         // Clash mode override (Direct/Global); no-op when the clash API is
@@ -486,15 +717,11 @@ impl ControlPlaneHandle {
         // IP back into eBPF DOMAIN_ROUTING_MAP so the next connection to the
         // same IP can be fast-pathed by eBPF domain rules instead of being
         // sniffed again.
-        if let Some(ref domain) = domain {
-            let is_userspace_route = handoff
-                .as_ref()
-                .map(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
-                .unwrap_or(true);
-            if is_userspace_route {
-                self.push_sniffed_domain_bitmap(&conn_info, domain, original_dst.ip())
-                    .await;
-            }
+        if let Some(domain) = &domain
+            && Self::should_write_sniffed_domain_bitmap(handoff.as_ref(), reroute_by_sniffed_domain)
+        {
+            self.push_sniffed_domain_bitmap(&conn_info, domain, original_dst.ip())
+                .await;
         }
 
         self.stats.record_connection(&outbound_name);
@@ -504,10 +731,10 @@ impl ControlPlaneHandle {
         } else {
             IpVersion::V4
         };
-        let (mut candidates, selection_mode) = {
+        let (mut candidates, selection_mode, selection_chain) = {
             let config = self.config.read().await;
             let gm = self.group_manager.read();
-            if let Some(group) = config
+            let (candidates, selection_mode) = if let Some(group) = config
                 .groups
                 .iter()
                 .find(|group| group.name == outbound_name)
@@ -522,7 +749,10 @@ impl ControlPlaneHandle {
                     resolve_outbound_nodes(&config, &gm, &outbound_name, ProbeDomain::Tcp, ipver),
                     SelectionPlanMode::Authoritative,
                 )
-            }
+            };
+            let selection_chain =
+                gm.selection_chain_for_network(&outbound_name, SelectionNetwork::Tcp);
+            (candidates, selection_mode, selection_chain)
         };
         // Only an unmeasured URLTest group is allowed to speculate. Its
         // candidate set is bounded before spawning so a large group cannot
@@ -613,10 +843,9 @@ impl ControlPlaneHandle {
                 // Resolve both IPv4 and IPv6, preferring the version that
                 // matches original_dst. Apply configurable timeout.
                 let is_v6 = original_dst.is_ipv6();
-                let dns_timeout = std::time::Duration::from_millis(
-                    self.config.read().await.global.dns_resolve_timeout_ms,
-                );
-                match tokio::time::timeout(dns_timeout, self.dns_resolver.resolve(domain)).await {
+                match tokio::time::timeout(dns_resolve_timeout, self.dns_resolver.resolve(domain))
+                    .await
+                {
                     Ok(Ok(resolved)) => {
                         // Prefer AAAA records for v6 original_dst, A records for v4.
                         let preferred_ip = if is_v6 {
@@ -659,287 +888,60 @@ impl ControlPlaneHandle {
             (original_dst, None)
         };
 
-        // Try each candidate node in parallel (happy-eyeballs style).
-        // Each task first checks the connection pool: a *ready* stream
-        // (protocol handshake already completed for this exact node+target)
-        // is reused directly as the data channel; a raw pooled TCP to the
-        // proxy server saves the connect RTT and still performs the
-        // protocol-level handshake (SOCKS5 CONNECT, etc.).
-        // Failed nodes are reported via traffic-based thresholds to avoid
-        // killing a node from a single transient failure.
-        // The first successful dial wins; remaining tasks are cancelled.
-        // An overall deadline prevents blocking indefinitely when all nodes
-        // are unreachable or extremely slow.
-        let dial_deadline = {
-            let config = self.config.read().await;
-            let per_node_ms = config.global.connect_timeout_ms.max(1000);
-            let overall_ms = (per_node_ms * 4).max(10000);
-            tokio::time::Instant::now() + std::time::Duration::from_millis(overall_ms)
-        };
-        let (mut proxy_stream, node): (crate::proxy::ProxyStream, &Node) = {
-            let ctx = self.clone();
-            let target = resolved_target;
-            let target_domain = target_domain.clone();
-            let outbound = outbound_name.clone();
-
-            let cold_urltest = selection_mode == SelectionPlanMode::ColdUrlTest;
-            let mut set = tokio::task::JoinSet::new();
-            for (idx, node) in candidates.iter().enumerate() {
-                let ctx = ctx.clone();
-                let node = (*node).clone();
-                let target_domain = target_domain.clone();
-                let generation = Arc::clone(&runtime_generation);
-                set.spawn(async move {
-                    if cold_urltest {
-                        // Absolute releases make only candidate zero immediate;
-                        // unreleased work has no dial permit and abort_all()
-                        // cancels it before it can start.
-                        wait_for_cold_urltest_release(idx).await;
-                    }
-                    let start = std::time::Instant::now();
-                    let per_dial_timeout = connect_timeout * 3;
-                    // Built-in direct/block dials are local connects bounded
-                    // by the connection admission limit; dead direct peers
-                    // must not starve the proxied-dial budget.
-                    let _dial_permit =
-                        if matches!(node.protocol, NodeProtocol::Direct | NodeProtocol::Block) {
-                            None
-                        } else {
-                            Some(generation.acquire_dial_permit().await)
-                        };
-                    let result = tokio::time::timeout(
-                        per_dial_timeout,
-                        Self::dial_pooled(
-                            &ctx.proxy_registry,
-                            &ctx.connection_pool,
-                            &generation,
-                            &node,
-                            target,
-                            target_domain.as_deref(),
-                            connect_timeout,
-                        ),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "dial timed out after {:?}",
-                            per_dial_timeout
-                        ))
-                    });
-                    let elapsed = start.elapsed();
-                    (result, idx, elapsed)
-                });
-            }
-
-            let mut last_err: Option<(String, String)> = None;
-            let mut first_err: Option<(String, String)> = None;
-            let mut timeout_count: usize = 0;
-            let mut winner: Option<(crate::proxy::ProxyStream, usize)> = None;
-            let mut remaining = set.len();
-
-            loop {
-                if remaining == 0 {
-                    break;
-                }
-                remaining -= 1;
-                match tokio::time::timeout_at(dial_deadline, set.join_next()).await {
-                    Ok(Some(task_result)) => {
-                        match task_result {
-                            Ok((Ok(stream), idx, _elapsed)) => {
-                                let node = &candidates[idx];
-                                let ipver = if original_dst.is_ipv6() {
-                                    IpVersion::V6
-                                } else {
-                                    IpVersion::V4
-                                };
-                                ctx.alive_set.report_available_traffic(
-                                    node.id,
-                                    ProbeDomain::Tcp,
-                                    ipver,
-                                );
-                                winner = Some((stream, idx));
-                                set.abort_all();
-                                break;
-                            }
-                            Ok((Err(e), idx, _elapsed)) => {
-                                let node = &candidates[idx];
-                                debug!("Parallel dial to {} failed: {}", node.name, e);
-                                ctx.stats.record_error(&outbound);
-                                let ipver = if original_dst.is_ipv6() {
-                                    IpVersion::V6
-                                } else {
-                                    IpVersion::V4
-                                };
-                                ctx.alive_set.report_unavailable_traffic(
-                                    node.id,
-                                    ProbeDomain::Tcp,
-                                    ipver,
-                                );
-                                ctx.alive_set
-                                    .record_dial_failure(node.id, ProbeDomain::Tcp, ipver);
-                                ctx.alive_set.notify_check_tcp(node.id);
-                                let msg = e.to_string();
-                                if msg.starts_with("dial timed out after") {
-                                    timeout_count += 1;
-                                }
-                                if first_err.is_none() {
-                                    first_err = Some((msg.clone(), node.name.clone()));
-                                }
-                                if remaining == 0 {
-                                    last_err = Some((msg, node.name.clone()));
-                                }
-                            }
-                            Err(_join_err) => {
-                                // Task was cancelled (abort_all) or panicked — ignore.
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_elapsed) => {
-                        set.abort_all();
-                        warn!(
-                            "Overall dial deadline reached for outbound '{}' ({} candidates, {} remaining)",
-                            outbound_name,
-                            candidates.len(),
-                            remaining
-                        );
-                        break;
-                    }
-                }
-            }
-
-            // Drain any remaining aborted tasks to avoid JoinSet drop panic.
-            while (set.join_next().await).is_some() {}
-
-            // Deposit fresh connections for losing candidates into the pool
-            // so the pool stays warm after a parallel-dial race. Limit to 2 deposits
-            // per race to avoid thundering herd on the proxy servers.
-            // Ready-capable handlers get a fully-dialed stream (handshake
-            // included, paid off the critical path); others get a bare TCP.
-            if outbound_name != "direct"
-                && outbound_name != "block"
-                && let Some((_, winning_idx)) = &winner
-            {
-                let mut deposit_count = 0u32;
-                for (idx, node) in candidates.iter().enumerate() {
-                    if idx == *winning_idx {
-                        continue;
-                    }
-                    if deposit_count >= 2 {
-                        break;
-                    }
-                    let node = node.clone();
-                    let node_addr = format!("{}:{}", node.host(), node.port);
-                    let pool = ctx.connection_pool.clone();
-                    let registry = ctx.proxy_registry.clone();
-                    let target_domain = target_domain.clone();
-                    let generation = Arc::clone(&runtime_generation);
-                    tokio::spawn(async move {
-                        let (ready_capable, bare_capable) = registry
-                            .find(node.protocol)
-                            .map(|entry| {
-                                let caps = (entry.descriptor.capabilities)(&node);
-                                (
-                                    (entry.descriptor.pool_ready_streams)(&node)
-                                        && caps.tcp
-                                        && !caps.multiplexed,
-                                    (entry.descriptor.pool_bare_tcp)(&node),
-                                )
-                            })
-                            .unwrap_or((false, false));
-                        if ready_capable {
-                            let key = ConnectionPool::ready_key(
-                                &node_addr,
-                                target,
-                                target_domain.as_deref(),
-                            );
-                            // Only hot targets earn a speculative ready
-                            // dial; a one-off flow gets none.
-                            let Some(_warm_guard) = pool.try_begin_warm(&key) else {
-                                return;
-                            };
-                            let _dial_permit = generation.acquire_dial_permit().await;
-                            match registry
-                                .dial_runtime(
-                                    generation,
-                                    node.id,
-                                    target,
-                                    target_domain.as_deref(),
-                                    connect_timeout,
-                                )
-                                .await
-                            {
-                                Ok(stream) => {
-                                    pool.deposit_ready(&key, stream).await;
-                                }
-                                Err(e) => {
-                                    debug!(
-                                        "Post-race pool deposit: ready dial to {} via {} failed: {}",
-                                        target, node_addr, e
-                                    );
-                                }
-                            }
-                            return;
-                        }
-                        if !bare_capable {
-                            // Multiplexed protocols pool whole sessions
-                            // instead; a bare TCP is useless to them.
-                            return;
-                        }
-                        let _dial_permit = generation.acquire_dial_permit().await;
-                        match honk_outbound::util::connect_outbound(&node_addr, connect_timeout)
-                            .await
-                        {
-                            Ok(stream) => {
-                                if is_tcp_stream_alive(&stream) {
-                                    pool.deposit_tcp(&node_addr, stream).await;
-                                } else {
-                                    debug!(
-                                        "Post-race pool deposit: stream to {} is dead",
-                                        node_addr
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                debug!(
-                                    "Post-race pool deposit: connect to {} failed: {}",
-                                    node_addr, e
-                                );
-                            }
-                        }
-                    });
-                    deposit_count += 1;
-                }
-            }
-
-            match winner {
-                Some((s, idx)) => (s, &candidates[idx]),
-                None => {
-                    if let Some((last_msg, last_name)) = last_err {
-                        let (first_msg, first_name) =
-                            first_err.unwrap_or_else(|| (last_msg.clone(), last_name.clone()));
-                        if outbound_name == "direct" || outbound_name == "block" {
-                            debug!(
-                                "Direct/block dial to {} failed ({}): {}",
-                                resolved_target, last_name, last_msg
-                            );
-                        } else {
-                            warn!(
-                                "All {} candidate(s) failed to dial {} ({} timed out; first error from '{}': {}; last error from '{}': {})",
-                                candidates.len(),
+        let cold_urltest = selection_mode == SelectionPlanMode::ColdUrlTest;
+        let candidate_refs: Vec<&Node> = candidates.iter().collect();
+        let raced = self
+            .race_candidates(
+                &candidate_refs,
+                resolved_target,
+                target_domain.clone(),
+                &outbound_name,
+                connect_timeout,
+                overall_dial_timeout,
+                Arc::clone(&runtime_generation),
+                ipver,
+                cold_urltest,
+            )
+            .await;
+        let (mut proxy_stream, node) = match raced {
+            Some(pair) => pair,
+            None => {
+                // Exactly one retry when the just-reported failure may have
+                // moved the plan (URLTest strike demotion). Same-plan
+                // outcomes (Selector pin, Fallback pin on a still-alive
+                // node, single-node outbound) yield the identical candidate
+                // and are not retried.
+                let mut retried: Option<(crate::proxy::ProxyStream, Node)> = None;
+                if selection_mode == SelectionPlanMode::Authoritative && candidates.len() == 1 {
+                    let group_manager = self.group_manager.read().clone();
+                    let plan = group_manager.selection_plan_for_domain(
+                        &outbound_name,
+                        ProbeDomain::Tcp,
+                        ipver,
+                    );
+                    if !plan.nodes.is_empty() && plan.nodes[0].id != candidates[0].id {
+                        let nodes = &plan.nodes[..plan.nodes.len().min(3)];
+                        retried = self
+                            .race_candidates(
+                                nodes,
                                 resolved_target,
-                                timeout_count,
-                                first_name,
-                                first_msg,
-                                last_name,
-                                last_msg
-                            );
-                        }
+                                target_domain.clone(),
+                                &outbound_name,
+                                connect_timeout,
+                                overall_dial_timeout,
+                                Arc::clone(&runtime_generation),
+                                ipver,
+                                false,
+                            )
+                            .await;
                     }
-                    // Per-candidate failures already counted as errors above;
-                    // only balance the active-connections counter here.
-                    self.stats.record_close(&outbound_name);
-                    return Ok(());
+                }
+                match retried {
+                    Some(pair) => pair,
+                    None => {
+                        self.stats.record_close(&outbound_name);
+                        return Ok(());
+                    }
                 }
             }
         };
@@ -954,43 +956,29 @@ impl ControlPlaneHandle {
         let (rule, rule_payload) = matched_rule
             .clone()
             .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
-        let chains = {
-            let gm = self.group_manager.read();
-            let mut chain = gm.selection_chain(&outbound_name);
-            // Groups without a formed selection (LoadBalance, cold URLTest)
-            // stop at the group tag — append the actual dialed leaf.
-            if chain.last() != Some(&node.name) {
-                chain.push(node.name.clone());
-            }
-            chain.reverse();
-            chain
-        };
+        let chains = connection_chains(selection_chain, &node.name);
         // Live byte counters shared with the relay task: it increments them
         // as data flows so /connections shows real-time totals instead of a
         // single close-time (never-visible) update.
         let conn_upload = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let process_path = match &handoff {
-            Some(ho) => ho.process_path().await,
-            None => None,
-        };
-        self.connection_tracker
-            .register(crate::connection_tracker::ConnectionEntry {
-                id: conn_id.clone(),
-                source: client_addr.to_string(),
-                destination: resolved_target.to_string(),
-                proxy: node.name.clone(),
-                rule,
-                rule_payload,
-                chains,
-                upload: conn_upload.clone(),
-                download: conn_download.clone(),
-                start_time: std::time::Instant::now(),
-                domain: target_domain.clone(),
-                network: "tcp".to_string(),
-                process: handoff.as_ref().and_then(|ho| ho.process_name()),
-                process_path,
-            });
+        flow.track(crate::connection_tracker::ConnectionEntry {
+            id: conn_id.clone(),
+            source: client_addr.to_string(),
+            destination: resolved_target.to_string(),
+            proxy: node.name.clone(),
+            rule,
+            rule_payload,
+            chains,
+            upload: conn_upload.clone(),
+            download: conn_download.clone(),
+            start_time: std::time::Instant::now(),
+            domain: target_domain.clone(),
+            network: "tcp".to_string(),
+            process: handoff.as_ref().and_then(|ho| ho.process_name()),
+            process_path: None,
+        });
+        self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
 
         debug!(
             network = "tcp",
@@ -1009,7 +997,6 @@ impl ControlPlaneHandle {
                 warn!("Failed to write sniffed bytes to proxy: {}", e);
                 self.stats.record_error(&outbound_name);
                 self.stats.record_close(&outbound_name);
-                self.connection_tracker.remove(&conn_id);
                 return Ok(());
             }
         }
@@ -1023,7 +1010,7 @@ impl ControlPlaneHandle {
         let relay_result = match proxy_stream.into_tcp_stream() {
             Ok(upstream) => {
                 relay::splice::relay_splice(
-                    stream,
+                    flow.stream_mut(),
                     upstream,
                     client_addr,
                     resolved_target,
@@ -1033,7 +1020,7 @@ impl ControlPlaneHandle {
             }
             Err(proxy_stream) => {
                 relay::splice::relay_auto(
-                    stream,
+                    flow.stream_mut(),
                     proxy_stream.stream,
                     client_addr,
                     resolved_target,
@@ -1042,10 +1029,10 @@ impl ControlPlaneHandle {
                 .await
             }
         };
+        flow.retire().await;
 
         match relay_result {
             Ok(relay_stats) => {
-                self.connection_tracker.remove(&conn_id);
                 self.stats.record_bytes(
                     &outbound_name,
                     relay_stats.client_to_proxy,
@@ -1068,11 +1055,8 @@ impl ControlPlaneHandle {
                         let (ready_capable, bare_capable) = registry
                             .find(node.protocol)
                             .map(|entry| {
-                                let caps = (entry.descriptor.capabilities)(&node);
                                 (
-                                    (entry.descriptor.pool_ready_streams)(&node)
-                                        && caps.tcp
-                                        && !caps.multiplexed,
+                                    (entry.descriptor.pool_ready_streams)(&node),
                                     (entry.descriptor.pool_bare_tcp)(&node),
                                 )
                             })
@@ -1133,7 +1117,6 @@ impl ControlPlaneHandle {
                 }
             }
             Err(e) => {
-                self.connection_tracker.remove(&conn_id);
                 // The relay updates these atomics as every read/splice completes.
                 // Preserve bytes moved before an I/O failure rather than turning
                 // the whole flow into a synthetic zero-byte success.
@@ -1164,31 +1147,6 @@ impl ControlPlaneHandle {
                 self.stats.record_error(&outbound_name);
                 self.stats.record_close(&outbound_name);
             }
-        }
-
-        // Event-driven lifecycle: the userspace relay has ended, so this
-        // flow's conntrack entries are dead state — retire both directions
-        // now instead of leaving them to the datapath/janitor timeouts
-        // (the model dae's SessionManager releaseFlow uses).  Late FIN/ACK
-        // stragglers hitting an empty entry simply pass through, which is
-        // harmless for a closed flow.
-        let mut reversed = tuples;
-        std::mem::swap(&mut reversed.src_ip, &mut reversed.dst_ip);
-        std::mem::swap(&mut reversed.src_port, &mut reversed.dst_port);
-        {
-            let mut ebpf = self.ebpf.write().await;
-            let mut removed = 0u32;
-            for key in [&tuples, &reversed] {
-                if ebpf.tcp_conn_state_remove(key).is_ok() {
-                    removed += 1;
-                    crate::ebpf::USERSPACE_CONN_STATE_DELETES
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            debug!(
-                "conn-state retire: {} -> {} removed {} entr(ies)",
-                client_addr, resolved_target, removed
-            );
         }
 
         if let (Some(ref ho), Some(ref domain)) = (handoff, sniff_result.domain)
@@ -1271,40 +1229,88 @@ impl ControlPlaneHandle {
             })
     }
 
-    pub(super) async fn serve_udp_connection(
-        &self,
-        lease: UdpInitLease,
-        udp_socket: Arc<UdpSocket>,
-    ) -> anyhow::Result<()> {
-        let mut cancellation = lease.cancellation();
+    fn should_write_sniffed_domain_bitmap(
+        handoff: Option<&HandoffResult>,
+        reroute_by_sniffed_domain: bool,
+    ) -> bool {
+        reroute_by_sniffed_domain
+            || handoff
+                .map(|handoff| handoff.outbound == OutboundIndex::ControlPlaneRouting as u8)
+                .unwrap_or(true)
+    }
+
+    pub(super) async fn serve_udp_connection(&self, lease: UdpInitLease) -> anyhow::Result<()> {
+        #[cfg(feature = "ebpf")]
+        let pending_cleanup = if lease.decision_token() == 0 {
+            None
+        } else {
+            let verdicts = self
+                .pending_udp_verdicts
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("staged UDP lease has no verdict owner"))?;
+            Some((
+                verdicts,
+                crate::control::nfqueue::PendingUdpVerdicts::identity_for_lease(&lease),
+            ))
+        };
+        #[cfg(not(feature = "ebpf"))]
+        if lease.decision_token() != 0 {
+            anyhow::bail!("staged UDP lease requires the ebpf feature");
+        }
+        let cancellation = lease.wait_cancellation();
         tokio::select! {
-            _ = cancellation.changed() => {
-                // Dropping the uncommitted lease removes only its generation.
+            _ = cancellation => {
+                #[cfg(feature = "ebpf")]
+                if let Some((verdicts, identity)) = &pending_cleanup {
+                    verdicts.cancel(*identity).await?;
+                }
                 Ok(())
             }
-            result = self.initialize_udp_connection(lease, udp_socket) => result,
+            result = self.initialize_udp_connection(lease) => {
+                let Err(error) = result else {
+                    return Ok(());
+                };
+                #[cfg(feature = "ebpf")]
+                if let Some((verdicts, identity)) = &pending_cleanup
+                    && let Err(cancel_error) = verdicts.cancel(*identity).await
+                {
+                    return Err(error.context(format!(
+                        "staged UDP cleanup also failed: {cancel_error}"
+                    )));
+                }
+                Err(error)
+            }
         }
     }
 
-    async fn initialize_udp_connection(
-        &self,
-        mut lease: UdpInitLease,
-        udp_socket: Arc<UdpSocket>,
-    ) -> anyhow::Result<()> {
+    async fn initialize_udp_connection(&self, mut lease: UdpInitLease) -> anyhow::Result<()> {
         let client_addr = lease.client_addr();
         let original_dst = lease.original_dst();
         let data = lease.first_payload();
+        #[cfg(feature = "ebpf")]
+        let pending = if lease.decision_token() == 0 {
+            None
+        } else {
+            let verdicts = self
+                .pending_udp_verdicts
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("staged UDP lease has no verdict owner"))?;
+            Some((
+                verdicts,
+                crate::control::nfqueue::PendingUdpVerdicts::identity_for_lease(&lease),
+            ))
+        };
+        #[cfg(not(feature = "ebpf"))]
+        if lease.decision_token() != 0 {
+            anyhow::bail!("staged UDP lease requires the ebpf feature");
+        }
         debug!(
-            "TPROXY UDP datagram from {} -> {} ({} bytes)",
+            "UDP datagram from {} -> {} ({} bytes, decision token {})",
             client_addr,
             original_dst,
-            data.len()
+            data.len(),
+            lease.decision_token()
         );
-
-        let connect_timeout = {
-            let config = self.config.read().await;
-            std::time::Duration::from_millis(config.global.connect_timeout_ms)
-        };
 
         let dial_mode = {
             let config = self.config.read().await;
@@ -1316,14 +1322,18 @@ impl ControlPlaneHandle {
                 .unwrap_or(DialMode::DomainPlusPlus)
         };
 
-        // These checks remain after the reservation only because DNS and
-        // sniffing historically lived in this slow handler. Their early exit
-        // drops the lease and therefore releases every reservation resource.
+        // These checks remain after reservation because DNS and sniffing
+        // share this initializer. A staged early exit must retire its held
+        // originals immediately.
         if is_honk_internal_addr(&original_dst.ip()) || is_honk_internal_addr(&client_addr.ip()) {
             trace!(
                 "Skipping honk-internal UDP {} -> {}",
                 client_addr, original_dst
             );
+            #[cfg(feature = "ebpf")]
+            if let Some((verdicts, identity)) = &pending {
+                verdicts.cancel(*identity).await?;
+            }
             return Ok(());
         }
         if is_broadcast_or_multicast(&original_dst.ip()) {
@@ -1331,16 +1341,26 @@ impl ControlPlaneHandle {
                 "Skipping broadcast/multicast UDP {} -> {}",
                 client_addr, original_dst
             );
+            #[cfg(feature = "ebpf")]
+            if let Some((verdicts, identity)) = &pending {
+                verdicts.cancel(*identity).await?;
+            }
             return Ok(());
         }
 
         if !lease.dns_checked() {
             match self
                 .dns_controller
-                .handle_udp_dns(&udp_socket, &data, client_addr, original_dst)
+                .handle_udp_dns(&data, client_addr, original_dst, None)
                 .await
             {
-                Ok(true) => return Ok(()),
+                Ok(true) => {
+                    #[cfg(feature = "ebpf")]
+                    if let Some((verdicts, identity)) = &pending {
+                        verdicts.cancel(*identity).await?;
+                    }
+                    return Ok(());
+                }
                 Ok(false) => {}
                 Err(error) => {
                     // Keep ordinary UDP forwarding available when DNS control
@@ -1354,8 +1374,8 @@ impl ControlPlaneHandle {
         }
 
         let mut quic_domain: Option<String>;
-        let sniff_terminal: bool;
         let mut follower_rx = None;
+        let mut sniffed_followers = Vec::new();
         {
             use crate::control::packet_sniffer::QuicSniffOutcome;
             let sniffer_key =
@@ -1372,24 +1392,21 @@ impl ControlPlaneHandle {
             if matches!(outcome, QuicSniffOutcome::Incomplete) {
                 follower_rx = lease.take_queue_receiver();
                 if let Some(rx) = follower_rx.as_mut() {
-                    outcome = self.collect_initial_fragments(sniffer_key, rx).await;
+                    (outcome, sniffed_followers) =
+                        self.collect_initial_fragments(sniffer_key, rx).await;
                 }
             }
             if matches!(outcome, QuicSniffOutcome::Incomplete) {
-                // Still unresolved within the budget.  The flow is confirmed
-                // QUIC (its Initial decrypted), so dropping is safe: the
-                // client retransmits into a fresh decision whose sniffer
-                // session already holds these fragments.  Relaying on an
-                // IP-only guess could pick the wrong outbound, offloading
-                // could bypass a domain rule — dropping is the only sound
-                // option.
                 debug!(
-                    "QUIC ClientHello unresolved within budget; dropping {} -> {} for retransmit",
+                    "QUIC ClientHello unresolved within budget; dropping for retransmit {} -> {}",
                     client_addr, original_dst
                 );
+                #[cfg(feature = "ebpf")]
+                if let Some((verdicts, identity)) = &pending {
+                    verdicts.cancel(*identity).await?;
+                }
                 return Ok(());
             }
-            sniff_terminal = outcome.is_terminal();
             quic_domain = outcome.into_domain();
         }
         if matches!(dial_mode, DialMode::Domain)
@@ -1412,7 +1429,9 @@ impl ControlPlaneHandle {
             client_addr.port(),
             17, // UDP
         );
-        let handoff = self.lookup_handoff(&tuples).await;
+        let handoff = self
+            .lookup_udp_handoff(&tuples, lease.decision_token())
+            .await?;
         let conn_info = ConnectionInfo {
             domain: quic_domain.clone(),
             dst_ip: original_dst.ip(),
@@ -1430,75 +1449,76 @@ impl ControlPlaneHandle {
             quic_domain.as_deref(),
             handoff.as_ref(),
         );
-        let (outbound_name, must) = if let Some(ho) = &handoff {
-            debug!("eBPF handoff UDP: outbound={}", ho.outbound);
+        let (userspace_outbound, userspace_must, userspace_mark, matched_rule) = {
+            let router = self.router.read().await;
+            if let Some(route) = router.route_full(&conn_info) {
+                (
+                    route.outbound_name.to_string(),
+                    route.must,
+                    route.mark,
+                    Some((route.rule_type.to_string(), route.rule_payload.to_string())),
+                )
+            } else {
+                (router.route(&conn_info).to_string(), false, 0, None)
+            }
+        };
+        let (routed_outbound, must, routed_mark) = if let Some(ho) = &handoff {
+            debug!(
+                "eBPF handoff UDP: outbound={}, token={}",
+                ho.outbound, ho.decision_token
+            );
             if ho.outbound == OutboundIndex::ControlPlaneRouting as u8 || reroute_by_sniffed_domain
             {
-                let router = self.router.read().await;
-                let (name, must) = router.route_with_must(&conn_info);
-                (name.to_string(), must)
+                (userspace_outbound, userspace_must, userspace_mark)
             } else {
-                (self.outbound_index_to_name(ho.outbound).await, ho.must != 0)
+                (
+                    self.outbound_index_to_name(ho.outbound).await,
+                    ho.must != 0,
+                    ho.mark,
+                )
             }
         } else {
-            let router = self.router.read().await;
-            let (name, must) = router.route_with_must(&conn_info);
-            (name.to_string(), must)
+            (userspace_outbound, userspace_must, userspace_mark)
         };
-        let outbound_name = self.apply_mode_override(outbound_name, must).await;
-
-        // Post-decision offload for confirmed-QUIC flows converging to
-        // direct: the flow leaves userspace without a single packet being
-        // relayed, so the server-visible 5-tuple never changes hands.
-        if sniff_terminal
-            && self
-                .try_offload_quic_flow(&tuples, &outbound_name, must, client_addr, original_dst)
-                .await
-        {
-            // Commit the handoff BEFORE claiming success: a plain lease drop
-            // would notify endpoint removal as UserspaceEndpointRetired and
-            // the removal worker would delete the conn_state that now
-            // anchors the offloaded flow.  A failed commit means the
-            // generation was retired mid-flight (reload) — do not claim the
-            // offload; the drop path unwinds the conn_state as usual.
-            if !lease.commit_offloaded() {
-                warn!(
-                    "UDP offload commit raced a generation retire for {} -> {}; offload unwound",
-                    client_addr, original_dst
-                );
-                return Ok(());
-            }
-            // Close the offload lifecycle when a sniffed domain drove the
-            // decision: once the conn_state is swept (120s idle), a
-            // mid-session packet is not an Initial and cannot be re-sniffed,
-            // so the route-time re-decision must find the domain's bitmap in
-            // DOMAIN_ROUTING_MAP — DomainKnown lets the kernel re-decide
-            // direct and offload at route time, with no userspace round-trip
-            // and no server-visible tuple change.  Only the offloaded path
-            // writes back: for a userspace-relayed flow a post-sweep kernel
-            // offload would switch the tuple mid-session.
-            if let Some(ref domain) = quic_domain {
-                let domain_drove_decision = handoff
-                    .as_ref()
-                    .map(|ho| ho.outbound == OutboundIndex::ControlPlaneRouting as u8)
-                    .unwrap_or(true)
-                    || reroute_by_sniffed_domain;
-                if domain_drove_decision {
-                    self.push_sniffed_domain_bitmap(&conn_info, domain, original_dst.ip())
-                        .await;
-                }
-            }
-            return Ok(());
-        }
-
-        let matched_rule = {
-            let router = self.router.read().await;
-            router
-                .route_full(&conn_info)
-                .map(|m| (m.rule_type.to_string(), m.rule_payload.to_string()))
-        };
+        #[cfg(feature = "ebpf")]
+        let routed_direct = routed_outbound == "direct";
+        let outbound_name = self.apply_mode_override(routed_outbound, must).await;
+        #[cfg(feature = "ebpf")]
+        let final_rule_mark = final_udp_rule_mark(routed_direct, &outbound_name, routed_mark);
+        #[cfg(not(feature = "ebpf"))]
+        let _ = routed_mark;
         self.stats
             .record_udp_route_latency(route_started_at.elapsed());
+        #[cfg(feature = "ebpf")]
+        if let Some((verdicts, identity)) = &pending {
+            match outbound_name.as_str() {
+                "direct" => {
+                    verdicts
+                        .activate_direct(*identity, &mut lease, final_rule_mark)
+                        .await?;
+                    if let Some(domain) = &quic_domain
+                        && Self::should_write_sniffed_domain_bitmap(
+                            handoff.as_ref(),
+                            reroute_by_sniffed_domain,
+                        )
+                    {
+                        self.push_sniffed_domain_bitmap(&conn_info, domain, original_dst.ip())
+                            .await;
+                    }
+                    return Ok(());
+                }
+                "block" => {
+                    verdicts.block(*identity, &mut lease).await?;
+                    return Ok(());
+                }
+                _ => {
+                    let final_outbound = self.outbound_name_to_index(&outbound_name).await;
+                    verdicts
+                        .activate_proxy(*identity, &lease, final_outbound, final_rule_mark)
+                        .await?;
+                }
+            }
+        }
         // This guard is created exactly once and is transferred to Ready only
         // after a real driver has reached its barrier.
         lease.set_connection_guard(self.stats.track_connection(&outbound_name));
@@ -1508,10 +1528,13 @@ impl ControlPlaneHandle {
         } else {
             IpVersion::V4
         };
-        let plan = {
+        let (plan, selection_chain) = {
             let config = self.config.read().await;
             let gm = self.group_manager.read();
-            resolve_udp_outbound_plan(&config, &gm, &outbound_name, requested_ipver)
+            let plan = resolve_udp_outbound_plan(&config, &gm, &outbound_name, requested_ipver);
+            let selection_chain =
+                gm.selection_chain_for_network(&outbound_name, SelectionNetwork::Udp);
+            (plan, selection_chain)
         };
 
         if plan.nodes.is_empty() {
@@ -1526,6 +1549,11 @@ impl ControlPlaneHandle {
             self.stats.record_error(&outbound_name);
             return Ok(());
         }
+
+        let connect_timeout = {
+            let config = self.config.read().await;
+            std::time::Duration::from_millis(config.global.connect_timeout_ms)
+        };
 
         // Cold URLTest preparation owns no endpoint state: no lease binding,
         // reply socket, driver, tracker, or application packet exists until
@@ -1638,8 +1666,9 @@ impl ControlPlaneHandle {
             ));
         }
         // Promotion is explicit and still pre-publication: detached AnyTLS
-        // sessions become generation-owned only for the finalized winner.
-        let transport = prepared_transport.commit()?;
+        // sessions and QUIC clients become generation-owned only for the
+        // finalized winner.
+        let transport = prepared_transport.commit().await?;
 
         // Both capacity (at reservation time) and anyfrom creation happen
         // after the winner is finalized and before the only first send. Any
@@ -1665,20 +1694,8 @@ impl ControlPlaneHandle {
         let (rule, rule_payload) = matched_rule
             .clone()
             .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
-        let chains = {
-            let gm = self.group_manager.read();
-            let mut chain = gm.selection_chain(&outbound_name);
-            if chain.last() != Some(&node.name) {
-                chain.push(node.name.clone());
-            }
-            chain.reverse();
-            chain
-        };
+        let chains = connection_chains(selection_chain, &node.name);
         let (conn_upload, conn_download) = endpoint.byte_counters();
-        let process_path = match &handoff {
-            Some(ho) => ho.process_path().await,
-            None => None,
-        };
         self.connection_tracker
             .register(crate::connection_tracker::ConnectionEntry {
                 id: conn_id.clone(),
@@ -1694,7 +1711,7 @@ impl ControlPlaneHandle {
                 domain: quic_domain.clone(),
                 network: "udp".to_string(),
                 process: handoff.as_ref().and_then(|ho| ho.process_name()),
-                process_path,
+                process_path: None,
             });
         endpoint.set_tracker(conn_id.clone());
         if !lease.set_tracker_id(conn_id.clone()) {
@@ -1718,6 +1735,7 @@ impl ControlPlaneHandle {
             client_addr,
             original_dst,
             lease.generation(),
+            lease.decision_token(),
             Arc::clone(&endpoint),
             queue_rx,
             reply_socket,
@@ -1739,10 +1757,11 @@ impl ControlPlaneHandle {
         let first = lease.take_first().ok_or_else(|| {
             anyhow::anyhow!("UDP initializer lost its first packet before driver start")
         })?;
-        driver.start(first)?;
+        driver.start_with_followers(first, sniffed_followers)?;
+        self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
         if let Err(error) = driver.wait_first_ack().await {
-            // PacketTransport Err and timeout are both ambiguous: the winner
-            // may have received data, so never replay this packet elsewhere.
+            // PacketTransport Err and timeout are ambiguous: the winner may
+            // have received part of the initial flight, so never replay it.
             self.stats.record_error(&outbound_name);
             return Err(error.into());
         }
@@ -1753,14 +1772,9 @@ impl ControlPlaneHandle {
         Ok(())
     }
 
-    /// After a userspace routing decision that used a sniffed domain, write
-    /// the matched domain rule's bitmap back into `DOMAIN_ROUTING_MAP` for
-    /// the destination IP, so the datapath can re-decide later flows to that
-    /// IP from the learned entry (DomainKnown) instead of userspace
-    /// sniffing.  Shared by the TCP sniff path and the UDP drop-and-reinject
-    /// offload; the entry lives in the same map and follows the same
-    /// lifecycle as DNS-learned routes (it survives conn_state sweeps).
-    /// Best-effort: a write failure is logged and never fails the flow.
+    /// Publish the matched sniffed-domain bitmap so later route-time
+    /// decisions can use the learned destination IP. Best-effort: a write
+    /// failure never fails the flow.
     async fn push_sniffed_domain_bitmap(
         &self,
         conn_info: &ConnectionInfo,
@@ -1811,118 +1825,291 @@ impl ControlPlaneHandle {
     /// A fragmented ClientHello: feed queued follower Initials to the
     /// sniffer until it resolves, or the packet/time budget runs out.
     /// Fragments of one flight arrive back-to-back, so the budget is small
-    /// and the common single-Initial path never enters this loop.  Followers
-    /// consumed here are gone from the driver queue; a flow that proceeds
-    /// to the userspace relay relies on the client's retransmission for
-    /// them (the flow is confirmed QUIC at this point, so that is safe).
+    /// and the common single-Initial path never enters this loop. Retained
+    /// followers are returned in receive order for the canonical UDP
+    /// endpoint driver.
     async fn collect_initial_fragments(
         &self,
         sniffer_key: crate::control::packet_sniffer::PacketSnifferKey,
         rx: &mut tokio::sync::mpsc::Receiver<crate::control::udp_endpoint::QueuedDatagram>,
-    ) -> crate::control::packet_sniffer::QuicSniffOutcome {
+    ) -> (
+        crate::control::packet_sniffer::QuicSniffOutcome,
+        Vec<crate::control::udp_endpoint::QueuedDatagram>,
+    ) {
         use crate::control::packet_sniffer::QuicSniffOutcome;
         const MAX_FRAGMENTS: u32 = 8;
         const MAX_WAIT: Duration = Duration::from_millis(250);
         let deadline = tokio::time::Instant::now() + MAX_WAIT;
         let mut outcome = QuicSniffOutcome::Incomplete;
+        let mut collected = Vec::with_capacity(MAX_FRAGMENTS as usize);
         for _ in 0..MAX_FRAGMENTS {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(datagram)) => {
                     outcome = self
                         .sniffer_pool
                         .feed_quic_initial(sniffer_key, datagram.payload());
+                    collected.push(datagram);
                     if !matches!(outcome, QuicSniffOutcome::Incomplete) {
                         break;
                     }
                 }
-                // Queue closed or budget exhausted.
                 _ => break,
             }
         }
-        outcome
+        (outcome, collected)
     }
 
-    /// UDP post-decision kernel offload via drop-and-reinject.  When the
-    /// flow's control-plane decision has fully converged (routing with the
-    /// sniffed domain, mode override) to `direct` and the sniff reached a
-    /// terminal confirmed-QUIC state (SNI extracted, or a complete
-    /// ClientHello without one — never an Incomplete CH), the flow is
-    /// released back to the kernel without userspace relaying a single
-    /// byte: publish `ROUTING_META_FLAG_OFFLOAD` on its conn_state and let
-    /// the caller commit the lease's `commit_offloaded` handoff, dropping
-    /// the in-flight Initial and any queued followers.  QUIC clients must
-    /// retransmit a lost Initial (RFC 9000), so the retransmission arrives
-    /// on the `lan_ingress` established-UDP path and passes straight
-    /// through; from the first server-seen packet onward the 5-tuple is the
-    /// client's own, never the engine's ephemeral socket.  The only cost is
-    /// one Initial RTO at flow setup.
-    ///
-    /// Non-QUIC flows are never offloaded here: they have no retransmission
-    /// guarantee, so dropping their first datagram could lose it — they keep
-    /// the full userspace relay.  No endpoint, tracker entry, or stats
-    /// connection is created on this path (the branch runs before any of
-    /// them exist), so nothing userspace-side is left frozen behind an
-    /// offloaded flow.  After 120s of silence the conn_state is swept and
-    /// the next Initial simply repeats this decide-drop-reinject cycle.
-    ///
-    /// Returns `true` when the offload bit was published and the caller must
-    /// commit the handoff and return.  A failed or impossible conn_state
-    /// write falls back to the ordinary userspace relay (`false`).
-    async fn try_offload_quic_flow(
+    /// Race the candidate dials: the first success wins, losers are
+    /// cancelled, and fresh connections for losers are deposited into the
+    /// pool (≤2 per race, off the critical path). Failures are reported via
+    /// traffic-based thresholds to avoid killing a node from a single
+    /// transient failure. Returns the winning stream and its already-owned
+    /// node; `None` means every candidate failed (already logged) — close
+    /// accounting stays with the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn race_candidates(
         &self,
-        tuples: &TuplesKey,
+        candidates: &[&Node],
+        resolved_target: SocketAddr,
+        target_domain: Option<String>,
         outbound_name: &str,
-        must: bool,
-        client_addr: SocketAddr,
-        original_dst: SocketAddr,
-    ) -> bool {
-        // Opt-in while the semantics bed in, parsed once at startup.
-        // Route-time must-direct offload is unaffected (kernel path from
-        // packet one).
-        if !self.udp_post_decision_offload {
-            return false;
+        connect_timeout: Duration,
+        overall_dial_timeout: Duration,
+        runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+        ipver: IpVersion,
+        cold_urltest: bool,
+    ) -> Option<(crate::proxy::ProxyStream, Node)> {
+        let dial_deadline = tokio::time::Instant::now() + overall_dial_timeout;
+        let ctx = self.clone();
+        let target = resolved_target;
+        let outbound = outbound_name.to_string();
+
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, node) in candidates.iter().enumerate() {
+            let ctx = ctx.clone();
+            let node = (*node).clone();
+            let target_domain = target_domain.clone();
+            let generation = Arc::clone(&runtime_generation);
+            set.spawn(async move {
+                if cold_urltest {
+                    // Absolute releases make only candidate zero immediate;
+                    // unreleased work has no dial permit and abort_all()
+                    // cancels it before it can start.
+                    wait_for_cold_urltest_release(idx).await;
+                }
+                let start = std::time::Instant::now();
+                let per_dial_timeout = connect_timeout * 3;
+                let result = tokio::time::timeout(
+                    per_dial_timeout,
+                    Self::dial_pooled(
+                        &ctx.proxy_registry,
+                        &ctx.connection_pool,
+                        &generation,
+                        &node,
+                        target,
+                        target_domain.as_deref(),
+                        connect_timeout,
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "dial timed out after {:?}",
+                        per_dial_timeout
+                    ))
+                });
+                let elapsed = start.elapsed();
+                (result, idx, elapsed, node)
+            });
         }
-        // Evaluate the predicate before the await: the read guard is !Send.
-        let allowed = {
-            let mode = self.mode_state.as_ref().map(|state| state.read());
-            udp_post_decision_offload_allowed(
-                mode.as_deref(),
-                outbound_name,
-                must,
-                client_addr,
-                original_dst,
-            )
-        };
-        if !allowed {
-            return false;
+
+        let mut last_err: Option<(String, String)> = None;
+        let mut first_err: Option<(String, String)> = None;
+        let mut timeout_count: usize = 0;
+        let mut winner: Option<(crate::proxy::ProxyStream, usize, Node)> = None;
+        let mut remaining = set.len();
+
+        loop {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            match tokio::time::timeout_at(dial_deadline, set.join_next()).await {
+                Ok(Some(task_result)) => match task_result {
+                    Ok((Ok((stream, fresh)), idx, elapsed, node)) => {
+                        ctx.alive_set
+                            .report_available_traffic(node.id, ProbeDomain::Tcp, ipver);
+                        // Real-traffic degradation fast path: a fresh
+                        // network dial far above the node's own EMA
+                        // counts toward strike demotion (3 in a row);
+                        // the emergency probe verifies the suspicion.
+                        if fresh
+                            && ctx.alive_set.report_dial_latency(
+                                node.id,
+                                ProbeDomain::Tcp,
+                                ipver,
+                                elapsed,
+                            )
+                        {
+                            ctx.alive_set.notify_check_tcp(node.id);
+                        }
+                        winner = Some((stream, idx, node));
+                        set.abort_all();
+                        break;
+                    }
+                    Ok((Err(e), _idx, _elapsed, node)) => {
+                        debug!("Parallel dial to {} failed: {}", node.name, e);
+                        ctx.stats.record_error(&outbound);
+                        ctx.alive_set
+                            .report_unavailable_traffic(node.id, ProbeDomain::Tcp, ipver);
+                        ctx.alive_set
+                            .record_dial_failure(node.id, ProbeDomain::Tcp, ipver);
+                        ctx.alive_set.notify_check_tcp(node.id);
+                        let msg = e.to_string();
+                        if msg.starts_with("dial timed out after") {
+                            timeout_count += 1;
+                        }
+                        if first_err.is_none() {
+                            first_err = Some((msg.clone(), node.name.clone()));
+                        }
+                        if remaining == 0 {
+                            last_err = Some((msg, node.name.clone()));
+                        }
+                    }
+                    Err(_join_err) => {}
+                },
+                Ok(None) => break,
+                Err(_elapsed) => {
+                    set.abort_all();
+                    warn!(
+                        "Overall dial deadline reached for outbound '{}' ({} candidates, {} remaining)",
+                        outbound_name,
+                        candidates.len(),
+                        remaining
+                    );
+                    break;
+                }
+            }
         }
-        match self.ebpf.write().await.offload_udp_flow(tuples) {
-            Ok(true) => {
-                debug!(
-                    network = "udp",
-                    outbound = %outbound_name,
-                    ip = %original_dst,
-                    src = %client_addr,
-                    ebpf_offload = true,
-                    "QUIC flow offloaded to eBPF, Initial dropped for retransmit: {} -> {}",
-                    client_addr,
-                    original_dst,
-                );
-                true
+
+        // Drain any remaining aborted tasks to avoid JoinSet drop panic.
+        while (set.join_next().await).is_some() {}
+
+        // Deposit fresh connections for losing candidates into the pool
+        // so the pool stays warm after a parallel-dial race. Limit to 2 deposits
+        // per race to avoid thundering herd on the proxy servers.
+        // Ready-capable handlers get a fully-dialed stream (handshake
+        // included, paid off the critical path); others get a bare TCP.
+        if outbound_name != "direct"
+            && outbound_name != "block"
+            && let Some((_, winning_idx, _)) = &winner
+        {
+            let mut deposit_count = 0u32;
+            for (idx, node) in candidates.iter().enumerate() {
+                if idx == *winning_idx {
+                    continue;
+                }
+                if deposit_count >= 2 {
+                    break;
+                }
+                let node = (*node).clone();
+                let node_addr = format!("{}:{}", node.host(), node.port);
+                let pool = ctx.connection_pool.clone();
+                let registry = ctx.proxy_registry.clone();
+                let target_domain = target_domain.clone();
+                let generation = Arc::clone(&runtime_generation);
+                tokio::spawn(async move {
+                    let (ready_capable, bare_capable) = registry
+                        .find(node.protocol)
+                        .map(|entry| {
+                            (
+                                (entry.descriptor.pool_ready_streams)(&node),
+                                (entry.descriptor.pool_bare_tcp)(&node),
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    if ready_capable {
+                        let key =
+                            ConnectionPool::ready_key(&node_addr, target, target_domain.as_deref());
+                        // Only hot targets earn a speculative ready
+                        // dial; a one-off flow gets none.
+                        let Some(_warm_guard) = pool.try_begin_warm(&key) else {
+                            return;
+                        };
+                        let _dial_permit = generation.acquire_dial_permit().await;
+                        match registry
+                            .dial_runtime(
+                                generation,
+                                node.id,
+                                target,
+                                target_domain.as_deref(),
+                                connect_timeout,
+                            )
+                            .await
+                        {
+                            Ok(stream) => {
+                                pool.deposit_ready(&key, stream).await;
+                            }
+                            Err(e) => {
+                                debug!(
+                                    "Post-race pool deposit: ready dial to {} via {} failed: {}",
+                                    target, node_addr, e
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    if !bare_capable {
+                        // Multiplexed protocols pool whole sessions
+                        // instead; a bare TCP is useless to them.
+                        return;
+                    }
+                    let _dial_permit = generation.acquire_dial_permit().await;
+                    match honk_outbound::util::connect_outbound(&node_addr, connect_timeout).await {
+                        Ok(stream) => {
+                            if is_tcp_stream_alive(&stream) {
+                                pool.deposit_tcp(&node_addr, stream).await;
+                            } else {
+                                debug!("Post-race pool deposit: stream to {} is dead", node_addr);
+                            }
+                        }
+                        Err(e) => {
+                            debug!(
+                                "Post-race pool deposit: connect to {} failed: {}",
+                                node_addr, e
+                            );
+                        }
+                    }
+                });
+                deposit_count += 1;
             }
-            Ok(false) => {
-                trace!(
-                    "UDP offload skipped, no published conn_state: {} -> {}",
-                    client_addr, original_dst,
-                );
-                false
-            }
-            Err(error) => {
-                warn!(
-                    "UDP offload write failed for {} -> {}; staying in userspace: {}",
-                    client_addr, original_dst, error
-                );
-                false
+        }
+
+        match winner {
+            Some((stream, _, node)) => Some((stream, node)),
+            None => {
+                if let Some((last_msg, last_name)) = last_err {
+                    let (first_msg, first_name) =
+                        first_err.unwrap_or_else(|| (last_msg.clone(), last_name.clone()));
+                    if outbound_name == "direct" || outbound_name == "block" {
+                        debug!(
+                            "Direct/block dial to {} failed ({}): {}",
+                            resolved_target, last_name, last_msg
+                        );
+                    } else {
+                        warn!(
+                            "All {} candidate(s) failed to dial {} ({} timed out; first error from '{}': {}; last error from '{}': {})",
+                            candidates.len(),
+                            resolved_target,
+                            timeout_count,
+                            first_name,
+                            first_msg,
+                            last_name,
+                            last_msg
+                        );
+                    }
+                }
+                None
             }
         }
     }
@@ -1939,6 +2126,11 @@ impl ControlPlaneHandle {
     ///
     /// Set `HONK_POOL_DISABLE=1` to bypass both pools entirely (fresh dial
     /// every time) — an A/B switch for diagnosing pool-related stalls.
+    ///
+    /// Returns the stream plus `fresh_network`: false ONLY on a ready-pool
+    /// acquire (local pool pop, no network round trip); bare-pool
+    /// handshakes, warm logical streams, and fresh dials all perform ≥1
+    /// round trip through the node and report true.
     async fn dial_pooled(
         registry: &ProxyRegistry,
         pool: &ConnectionPool,
@@ -1947,7 +2139,7 @@ impl ControlPlaneHandle {
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
-    ) -> anyhow::Result<crate::proxy::ProxyStream> {
+    ) -> anyhow::Result<(crate::proxy::ProxyStream, bool)> {
         static POOL_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let pool_disabled = *POOL_DISABLED.get_or_init(|| {
             std::env::var("HONK_POOL_DISABLE")
@@ -1960,34 +2152,46 @@ impl ControlPlaneHandle {
             .find(node.protocol)
             .ok_or_else(|| anyhow::anyhow!("No handler for protocol {:?}", node.protocol))?;
 
-        if !pool_disabled {
-            // Ready pool: a fully-dialed stream bound to this exact
-            // node+target. Reused directly as the data channel.
-            if (entry.descriptor.pool_ready_streams)(node) {
-                let key = ConnectionPool::ready_key(&addr, target, target_domain);
-                if let Some(stream) = pool.acquire_ready(&key).await {
-                    tracing::debug!(
-                        "Pooled ready stream via {} acquired for {} (handshake skipped)",
-                        addr,
-                        target
-                    );
-                    return Ok(stream);
-                }
+        if !pool_disabled && (entry.descriptor.pool_ready_streams)(node) {
+            let key = ConnectionPool::ready_key(&addr, target, target_domain);
+            if let Some(stream) = pool.acquire_ready(&key).await {
+                tracing::debug!(
+                    "Pooled ready stream via {} acquired for {} (handshake skipped)",
+                    addr,
+                    target
+                );
+                return Ok((stream, false));
             }
+        }
 
-            // Bare pool: raw TCP to the proxy server. Multiplexed
-            // protocols opt out (pool_bare_tcp): their session pool
-            // already holds warm connections and a bare hit would force
-            // a new mux session per flow.
-            if (entry.descriptor.pool_bare_tcp)(node)
-                && let Some(tcp) = pool.acquire_tcp(&addr).await
-            {
-                tracing::debug!("Pooled TCP to {} acquired for {}", addr, target);
-                return entry
-                    .tcp
-                    .dial_with_tcp(node, target, target_domain, tcp, connect_timeout)
-                    .await;
-            }
+        // Ready streams paid their connect and protocol handshake before
+        // entering this path. For a pool miss, gate only work that can open
+        // a physical connection: a warm generation-owned QUIC/AnyTLS runtime
+        // merely opens a logical stream on its retained transport.
+        let reuses_generation_transport = entry.descriptor.has_generation_runtime(node)
+            && generation
+                .get(&node.id)
+                .is_some_and(|runtime| runtime.is_warm_or_stateless());
+        let _dial_permit = if matches!(node.protocol, NodeProtocol::Direct | NodeProtocol::Block)
+            || reuses_generation_transport
+        {
+            None
+        } else {
+            Some(generation.acquire_dial_permit().await)
+        };
+
+        // A raw pooled TCP still needs its protocol handshake. Multiplexed
+        // protocols opt out because their node runtime owns the transport.
+        if !pool_disabled
+            && (entry.descriptor.pool_bare_tcp)(node)
+            && let Some(tcp) = pool.acquire_tcp(&addr).await
+        {
+            tracing::debug!("Pooled TCP to {} acquired for {}", addr, target);
+            return entry
+                .tcp
+                .dial_with_tcp(node, target, target_domain, tcp, connect_timeout)
+                .await
+                .map(|stream| (stream, true));
         }
 
         // Pool miss (or pools disabled) — fresh connect through the
@@ -2005,11 +2209,13 @@ impl ControlPlaneHandle {
                     connect_timeout,
                 )
                 .await
+                .map(|stream| (stream, true))
         } else {
             entry
                 .tcp
                 .dial(node, target, target_domain, connect_timeout)
                 .await
+                .map(|stream| (stream, true))
         }
     }
 }
@@ -2067,11 +2273,19 @@ mod sniffed_domain_routing_tests {
             outbound,
             must,
             mark: 0,
+            decision_token: 0,
             dscp: 0,
             mac: [0; 6],
             pname: [0; 16],
             pid: 0,
         }
+    }
+
+    #[test]
+    fn udp_direct_mark_preserves_rule_and_clears_override() {
+        assert_eq!(final_udp_rule_mark(true, "direct", 0x1234), 0x1234);
+        assert_eq!(final_udp_rule_mark(false, "direct", 0x1234), 0);
+        assert_eq!(final_udp_rule_mark(false, "proxy", 0x1234), 0x1234);
     }
 
     #[test]
@@ -2088,6 +2302,27 @@ mod sniffed_domain_routing_tests {
                 Some(&group)
             ));
         }
+    }
+
+    #[test]
+    fn tcp_domain_writeback_includes_preliminary_handoffs() {
+        for outbound in [OutboundIndex::Direct as u8, OutboundIndex::UserBase as u8] {
+            assert!(ControlPlaneHandle::should_write_sniffed_domain_bitmap(
+                Some(&handoff(outbound, 0)),
+                true,
+            ));
+        }
+        assert!(ControlPlaneHandle::should_write_sniffed_domain_bitmap(
+            Some(&handoff(OutboundIndex::ControlPlaneRouting as u8, 0)),
+            false,
+        ));
+        assert!(ControlPlaneHandle::should_write_sniffed_domain_bitmap(
+            None, false,
+        ));
+        assert!(!ControlPlaneHandle::should_write_sniffed_domain_bitmap(
+            Some(&handoff(OutboundIndex::Direct as u8, 0)),
+            false,
+        ));
     }
 
     #[test]
@@ -2170,5 +2405,331 @@ mod cold_urltest_tests {
             2,
             "cancelled unreleased candidate must not start"
         );
+    }
+}
+
+#[cfg(test)]
+mod tcp_flow_lifecycle_tests {
+    use super::*;
+    use crate::connection_tracker::ConnectionEntry;
+    use crate::ebpf::mock::MockEbpfBackend;
+    use honk_ebpf_common::RedirectTuple;
+    use honk_ebpf_common::conn::{ConnState, TcpState};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::io::AsyncReadExt;
+
+    fn forward_tuple() -> TuplesKey {
+        build_tuples_key(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)),
+            443,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            50_000,
+            6,
+        )
+    }
+
+    fn reverse_tuple() -> TuplesKey {
+        build_tuples_key(
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            50_000,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)),
+            443,
+            6,
+        )
+    }
+
+    fn set_padding(tuple: &mut TuplesKey, padding: [u8; 3]) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                padding.as_ptr(),
+                (tuple as *mut TuplesKey).cast::<u8>().add(37),
+                padding.len(),
+            );
+        }
+    }
+
+    fn backend() -> Arc<RwLock<Box<dyn EbpfBackend>>> {
+        Arc::new(RwLock::new(Box::new(MockEbpfBackend::new())))
+    }
+
+    fn tracked_entry(id: &str) -> ConnectionEntry {
+        ConnectionEntry {
+            id: id.to_string(),
+            source: "192.0.2.1:50000".to_string(),
+            destination: "203.0.113.2:443".to_string(),
+            proxy: "direct".to_string(),
+            rule: "Fallback".to_string(),
+            rule_payload: String::new(),
+            chains: vec!["direct".to_string()],
+            upload: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            download: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            start_time: std::time::Instant::now(),
+            domain: None,
+            network: "tcp".to_string(),
+            process: None,
+            process_path: None,
+        }
+    }
+
+    async fn tcp_pair() -> anyhow::Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let connect = TcpStream::connect(addr);
+        let (accepted, peer) = tokio::join!(listener.accept(), connect);
+        Ok((accepted?.0, peer?))
+    }
+
+    #[test]
+    fn directional_key_ignores_padding_and_refcounts_owners() {
+        let mut first = forward_tuple();
+        let mut second = forward_tuple();
+        set_padding(&mut first, [1, 2, 3]);
+        set_padding(&mut second, [4, 5, 6]);
+        let key = TcpFlowKey::from_tuples(&first);
+
+        assert_eq!(key, TcpFlowKey::from_tuples(&second));
+        assert_eq!(
+            key,
+            TcpFlowKey::from_redirect(&RedirectTuple::from_tuples(&first))
+        );
+        let reverse = TcpFlowKey::from_tuples(&reverse_tuple());
+        assert_ne!(key, reverse);
+
+        let pins = TcpFlowPins::default();
+        pins.retain(key);
+        pins.retain(key);
+        pins.retain(reverse);
+        assert_eq!(pins.snapshot().len(), 2);
+        assert_eq!(pins.release(key), Some(false));
+        assert!(pins.snapshot().contains(&key));
+        assert_eq!(pins.release(key), Some(true));
+        assert!(!pins.snapshot().contains(&key));
+        assert!(pins.snapshot().contains(&reverse));
+        assert_eq!(pins.release(key), None);
+        assert_eq!(pins.release(reverse), Some(true));
+        assert!(pins.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tcp_flow_guard_abort_releases_pin_tracker_and_socket() -> anyhow::Result<()> {
+        let (stream, mut peer) = tcp_pair().await?;
+        let pins = Arc::new(TcpFlowPins::default());
+        let tracker = Arc::new(ConnectionTracker::new());
+        let mut flow = TcpFlowGuard::new(
+            stream,
+            forward_tuple(),
+            Arc::clone(&pins),
+            backend(),
+            Arc::clone(&tracker),
+        );
+        flow.track(tracked_entry("abort"));
+        assert_eq!(pins.snapshot().len(), 1);
+        assert_eq!(tracker.snapshot().len(), 1);
+
+        let task = tokio::spawn(async move {
+            let _flow = flow;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(pins.snapshot().is_empty());
+        assert!(tracker.snapshot().is_empty());
+
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_retire_waits_for_final_owner() -> anyhow::Result<()> {
+        let tuple = forward_tuple();
+        let backend = backend();
+        backend.write().await.tcp_conn_state_store(
+            &tuple,
+            &ConnState {
+                state: TcpState::TcpStateActive as u8,
+                last_seen_ns: 0,
+                ..Default::default()
+            },
+        )?;
+        let pins = Arc::new(TcpFlowPins::default());
+        let tracker = Arc::new(ConnectionTracker::new());
+        let (first_stream, _first_peer) = tcp_pair().await?;
+        let (second_stream, _second_peer) = tcp_pair().await?;
+        let first = TcpFlowGuard::new(
+            first_stream,
+            tuple,
+            Arc::clone(&pins),
+            Arc::clone(&backend),
+            Arc::clone(&tracker),
+        );
+        let second = TcpFlowGuard::new(
+            second_stream,
+            tuple,
+            Arc::clone(&pins),
+            Arc::clone(&backend),
+            tracker,
+        );
+
+        first.retire().await;
+        assert!(
+            backend
+                .read()
+                .await
+                .tcp_conn_state_lookup(&tuple)?
+                .is_some()
+        );
+        assert!(pins.snapshot().contains(&TcpFlowKey::from_tuples(&tuple)));
+
+        second.retire().await;
+        assert!(
+            backend
+                .read()
+                .await
+                .tcp_conn_state_lookup(&tuple)?
+                .is_none()
+        );
+        assert!(pins.snapshot().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_retire_preserves_newer_incarnation() -> anyhow::Result<()> {
+        let tuple = forward_tuple();
+        let reverse = reverse_tuple();
+        let old = ConnState {
+            state: TcpState::TcpStateActive as u8,
+            last_seen_ns: 0,
+            ..Default::default()
+        };
+        let backend = backend();
+        {
+            let mut backend = backend.write().await;
+            backend.tcp_conn_state_store(&tuple, &old)?;
+            backend.tcp_conn_state_store(&reverse, &old)?;
+        }
+
+        let pins = Arc::new(TcpFlowPins::default());
+        let tracker = Arc::new(ConnectionTracker::new());
+        let (stream, mut peer) = tcp_pair().await?;
+        let mut flow = TcpFlowGuard::new(
+            stream,
+            tuple,
+            Arc::clone(&pins),
+            Arc::clone(&backend),
+            Arc::clone(&tracker),
+        );
+        flow.track(tracked_entry("replacement"));
+
+        let mut backend_guard = backend.write().await;
+        let retire = tokio::spawn(flow.retire());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !tracker.snapshot().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        backend_guard.tcp_conn_state_store(
+            &tuple,
+            &ConnState {
+                last_seen_ns: u64::MAX,
+                ..old
+            },
+        )?;
+        drop(backend_guard);
+        retire.await?;
+
+        let backend = backend.read().await;
+        assert_eq!(
+            backend
+                .tcp_conn_state_lookup(&tuple)?
+                .expect("replacement state")
+                .last_seen_ns,
+            u64::MAX
+        );
+        assert!(backend.tcp_conn_state_lookup(&reverse)?.is_some());
+        drop(backend);
+        assert!(pins.snapshot().is_empty());
+        assert!(tracker.snapshot().is_empty());
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await??,
+            0
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dial_permit_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ready_pool_hit_does_not_wait_for_physical_dial_permit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let tcp = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut node = Node {
+            name: "ready-socks".into(),
+            protocol: NodeProtocol::Socks5,
+            address: server_addr.ip().to_string(),
+            port: server_addr.port(),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        let generation = Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(
+                &[node.clone()],
+                1,
+                None,
+            )
+            .unwrap()
+            .0,
+        );
+        let _held = generation.acquire_dial_permit().await;
+        let pool = ConnectionPool::new();
+        let key =
+            ConnectionPool::ready_key(&format!("{}:{}", node.host(), node.port), target, None);
+        pool.deposit_ready(
+            &key,
+            crate::proxy::ProxyStream {
+                stream: Box::new(tcp),
+                target_addr: target,
+                target_domain: None,
+            },
+        )
+        .await;
+        let registry = ProxyRegistry::default_resolver().unwrap();
+
+        let (stream, fresh) = tokio::time::timeout(
+            Duration::from_millis(100),
+            ControlPlaneHandle::dial_pooled(
+                &registry,
+                &pool,
+                &generation,
+                &node,
+                target,
+                None,
+                Duration::from_secs(1),
+            ),
+        )
+        .await
+        .expect("ready stream must bypass an exhausted physical-dial gate")
+        .unwrap();
+        assert!(
+            !fresh,
+            "a ready-pool acquire performs no network round trip"
+        );
+
+        drop(stream);
+        server.abort();
     }
 }

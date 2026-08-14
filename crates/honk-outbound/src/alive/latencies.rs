@@ -4,9 +4,10 @@ use parking_lot::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// One latency sample. `synthetic` marks the 10s placeholder pushed on
-/// failure: it counts for selection statistics (dead nodes sort last) but
-/// is not a real measurement and must never be displayed as clash delay
-/// history (dashboards otherwise show a bogus 10000ms).
+/// failure: it is not a real measurement and must never be displayed as
+/// clash delay history (dashboards otherwise show a bogus 10000ms), and it
+/// never feeds the moving average. Selection demotion no longer reads this
+/// flag — it lives on `DialerCollection::failure_strikes`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LatencySample {
     pub latency: Duration,
@@ -81,12 +82,6 @@ impl Latencies10 {
         Some(self.buf[self.last_index()?].latency)
     }
 
-    /// Latest sample, synthetic included.
-    #[allow(dead_code)]
-    pub(crate) fn last_sample(&self) -> Option<LatencySample> {
-        Some(self.buf[self.last_index()?])
-    }
-
     /// Latest REAL (non-synthetic) sample, scanning back from the tail —
     /// display semantics (clash delay history).
     pub(crate) fn last_real_sample(&self) -> Option<LatencySample> {
@@ -113,7 +108,7 @@ impl Latencies10 {
         Some(self.sum / self.len as u32)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         self.len
     }
@@ -144,11 +139,6 @@ impl SyncLatencies10 {
 
     pub(crate) fn avg(&self) -> Option<Duration> {
         self.inner.lock().avg()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn count(&self) -> usize {
-        self.inner.lock().count()
     }
 }
 

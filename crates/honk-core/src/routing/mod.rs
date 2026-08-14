@@ -1,6 +1,6 @@
 //! Routing engine: compiles rules and determines outbound for connections.
 
-use honk_config::routing::{RoutingOutbound, RoutingRule};
+use honk_config::routing::RoutingRule;
 use regex::Regex;
 use std::net::IpAddr;
 
@@ -338,12 +338,7 @@ impl Router {
             let not_ip_trie = BinaryLpmTrie::from_nets(&not_ip_nets);
             let not_source_ip_trie = BinaryLpmTrie::from_nets(&not_source_ip_nets);
 
-            let (outbound, outbound_must) = match &rule.outbound {
-                RoutingOutbound::Simple(name) => parse_outbound(name),
-                RoutingOutbound::Complex { outbounds, .. } => {
-                    parse_outbound(outbounds.first().cloned().unwrap_or_default().as_str())
-                }
-            };
+            let (outbound, outbound_must) = parse_outbound(rule.outbound.as_str());
 
             let (rule_type, rule_payload) = rule
                 .condition
@@ -414,6 +409,10 @@ impl Router {
         })
     }
 
+    pub const fn default_outbound(&self) -> &str {
+        self.default_outbound.as_str()
+    }
+
     pub fn route(&self, conn: &ConnectionInfo) -> &str {
         match self.route_full(conn) {
             Some(r) => r.outbound_name,
@@ -433,7 +432,7 @@ impl Router {
     pub fn route_with_must(&self, conn: &ConnectionInfo) -> (&str, bool) {
         match self.route_full(conn) {
             Some(r) => (r.outbound_name, r.must),
-            None => (self.route(conn), false),
+            None => (self.default_outbound(), false),
         }
     }
 
@@ -601,7 +600,6 @@ impl Router {
             }
         }
 
-        // MAC address matching (exact, canonical form)
         if !route.mac_addresses.is_empty() {
             match conn.mac {
                 Some(ref mac) => match normalize_mac(mac) {
