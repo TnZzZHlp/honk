@@ -66,6 +66,32 @@ fn nfqueue_token_retry_backoff_caps_at_thirty_seconds() {
     assert_eq!(backoff.failed(), Duration::from_secs(1));
 }
 
+#[tokio::test(start_paused = true)]
+async fn network_refresh_retry_resends_with_backoff_then_stops() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let retry = spawn_network_refresh_retry(tx);
+
+    for delay in [5, 15, 60] {
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(ControlCommand::NetworkChanged)
+        ));
+    }
+    retry
+        .await
+        .expect("retry task stops after the backoff ladder");
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_refresh_retry_exits_when_control_plane_is_gone() {
+    let (tx, rx) = mpsc::channel::<ControlCommand>(1);
+    drop(rx);
+    let retry = spawn_network_refresh_retry(tx);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    retry.await.expect("retry task exits on a closed channel");
+}
+
 #[test]
 fn test_build_dns_probe_query() {
     let q = build_dns_probe_query();
@@ -152,6 +178,98 @@ async fn test_resolve_udp_check_target() {
     assert_eq!(
         resolve_udp_check_target(&["dns.example".into()], Some(hook)).await,
         "10.9.8.7:53".parse().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn quic_failure_trains_score_without_failing_dns_udp_health() {
+    use honk_config::node::{Group, GroupPolicy};
+    use honk_outbound::group::{GroupManager, ScoreTarget, SelectionNetwork};
+
+    let node = udp_test_node();
+    let mut other = node.clone();
+    other.name = "udp-test-other".into();
+    other.port += 1;
+    other.id = other.derive_id();
+    let group = Group {
+        name: "score".into(),
+        policy: GroupPolicy::Score,
+        nodes: vec![node.id, other.id],
+        ..Group::default()
+    };
+    let config = Config {
+        nodes: vec![node.clone(), other.clone()],
+        groups: vec![group.clone()],
+        ..Config::default()
+    };
+    let manager: SharedGroupManager = Arc::new(parking_lot::RwLock::new(Arc::new(
+        GroupManager::new(&[group], &[node.clone(), other.clone()]),
+    )));
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler = Arc::new(UdpTestHandler {
+        mode: UdpTestMode::DnsResponse {
+            dials: Arc::clone(&dials),
+        },
+    });
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        honk_outbound::proxy::ProtocolEntry::new(node.protocol, handler.clone())
+            .with_packet(handler),
+    );
+    let runtime = Arc::new(parking_lot::RwLock::new(Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(&[node.clone(), other.clone()])
+            .unwrap(),
+    )));
+    let resolver: crate::outbound::ResolveHook = Arc::new(|_host, port| {
+        Box::pin(async move { vec![SocketAddr::from(([127, 0, 0, 1], port))] })
+    });
+    let quic_target = resolve_quic_score_target(
+        "https://quic.example.test:9443/generate_204",
+        Some(resolver),
+    )
+    .await
+    .unwrap();
+    let context = probers::quic_probe_context(&quic_target);
+    assert_eq!(context.network, SelectionNetwork::Udp);
+    assert_eq!(context.probe_domain, ProbeDomain::DataUdp);
+    assert_eq!(context.target_family, Some(IpVersion::V4));
+    assert_eq!(
+        context.target,
+        Some(ScoreTarget::domain("quic.example.test", 9443))
+    );
+    assert_eq!(
+        manager
+            .read()
+            .selection_plan_for_target("score", &context)
+            .entries[0]
+            .node
+            .id,
+        node.id
+    );
+    let prober = probers::ProxyUdpProber::new(
+        Arc::new(RwLock::new(config)),
+        Arc::new(registry),
+        runtime,
+        Arc::new(StatsManager::new()),
+        "127.0.0.1:53".parse().unwrap(),
+        "127.0.0.1:53".parse::<SocketAddr>().unwrap().into(),
+        Some(quic_target),
+        manager.clone(),
+    );
+
+    let result =
+        honk_outbound::alive::UdpProber::probe_udp(&prober, &node.name, Duration::from_millis(30))
+            .await;
+    assert!(result.is_ok(), "DNS health result: {result:?}");
+    assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(
+        manager
+            .read()
+            .selection_plan_for_target("score", &context)
+            .entries[0]
+            .node
+            .id,
+        other.id
     );
 }
 
@@ -1419,6 +1537,280 @@ fn domain_reality_same_family_wrong_ip_is_mismatch() {
     );
 }
 
+fn source_routed_dns_resolver(
+    source_cidr: &str,
+    selected_ip: std::net::Ipv4Addr,
+    fallback_ip: std::net::Ipv4Addr,
+) -> anyhow::Result<DnsResolver> {
+    struct SourceRoutedUpstream {
+        selected_ip: std::net::Ipv4Addr,
+        fallback_ip: std::net::Ipv4Addr,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::dns::forwarder::DnsUpstreamPool for SourceRoutedUpstream {
+        async fn query(&self, upstream_name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let ip = if upstream_name == "selected" {
+                self.selected_ip
+            } else {
+                self.fallback_ip
+            };
+            let mut response = raw.to_vec();
+            anyhow::ensure!(response.len() >= 12, "short DNS query");
+            response[2] = 0x81;
+            response[3] = 0x80;
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            response.extend_from_slice(&ip.octets());
+            Ok(response)
+        }
+    }
+
+    let config = honk_config::dns::DnsConfig {
+        strategy: honk_config::dns::DnsStrategy::Ipv4Only,
+        routing: honk_config::dns::DnsRouting {
+            request: honk_config::dns::DnsRequestRouting {
+                rules: vec![honk_config::dns::DnsRequestRule {
+                    conditions: vec![honk_config::dns::DnsCond::Sip {
+                        not: false,
+                        cidrs: vec![source_cidr.into()],
+                    }],
+                    action: honk_config::dns::DnsRequestAction::Upstream("selected".into()),
+                }],
+                fallback: honk_config::dns::DnsRequestAction::Upstream("fallback".into()),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let router = Arc::new(crate::dns::routing::DnsRouter::new_from_dns_config(
+        &config,
+    )?);
+    let forwarder = Arc::new(
+        crate::dns::forwarder::DnsForwarder::new(
+            Arc::new(SourceRoutedUpstream {
+                selected_ip,
+                fallback_ip,
+            }),
+            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(1))),
+            router,
+        )
+        .with_cache_enabled(false)
+        .with_policy_from_config(&config)?,
+    );
+    DnsResolver::with_forwarder(&config, forwarder)
+}
+
+fn tls_client_hello(sni: &str) -> Vec<u8> {
+    let hello = crate::control::quic::test_utils::build_client_hello(Some(sni));
+    let mut record = vec![0x16, 0x03, 0x01];
+    record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hello);
+    record
+}
+
+async fn store_active_tcp_flow(
+    handle: &ControlPlaneHandle,
+    original_dst: SocketAddr,
+    client_addr: SocketAddr,
+) -> anyhow::Result<()> {
+    let tuples = build_tuples_key(
+        original_dst.ip(),
+        original_dst.port(),
+        client_addr.ip(),
+        client_addr.port(),
+        6,
+    );
+    handle.ebpf.write().await.tcp_conn_state_store(
+        &tuples,
+        &honk_ebpf_common::conn::ConnState {
+            state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
+            last_seen_ns: 1,
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_domain_reality_uses_client_source() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let original_dst = listener.local_addr()?;
+    let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+    config.ensure_builtin_nodes();
+    config.global.dial_mode = "domain".into();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut handle = udp_test_handle(
+        config,
+        UdpTestMode::TcpHold {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+        1,
+    );
+    handle.dns_resolver = Arc::new(source_routed_dns_resolver(
+        "127.0.0.42/32",
+        original_dst.ip().to_string().parse()?,
+        "192.0.2.1".parse()?,
+    )?);
+
+    let client_socket = tokio::net::TcpSocket::new_v4()?;
+    client_socket.bind("127.0.0.42:0".parse()?)?;
+    let mut client = client_socket.connect(original_dst).await?;
+    let (accepted, client_addr) = listener.accept().await?;
+    store_active_tcp_flow(&handle, original_dst, client_addr).await?;
+    let task_handle = handle.clone();
+    let mut task =
+        tokio::spawn(async move { task_handle.serve_connection(accepted, client_addr).await });
+    let hello = tls_client_hello("source.test");
+    client.write_all(&hello).await?;
+    tokio::select! {
+        _ = entered.notified() => {}
+        result = &mut task => anyhow::bail!("TCP handler exited before dial: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => anyhow::bail!("TCP dial timed out"),
+    }
+    release.notify_one();
+    let (mut upstream, _) =
+        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+
+    let tracked = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(entry) = handle.connection_tracker.snapshot().into_iter().next() {
+                break entry;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(tracked.domain.as_deref(), Some("source.test"));
+
+    let mut received = vec![0; hello.len()];
+    upstream.read_exact(&mut received).await?;
+    assert_eq!(received, hello);
+    client.shutdown().await?;
+    upstream.shutdown().await?;
+    drop(client);
+    drop(upstream);
+    tokio::time::timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn udp_domain_reality_uses_client_source() -> anyhow::Result<()> {
+    let client = addr("192.0.2.10:53000");
+    let original_dst = addr("198.51.100.20:443");
+    let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
+    config.ensure_builtin_nodes();
+    config.global.dial_mode = "domain".into();
+    let mut handle = udp_test_handle(config, UdpTestMode::Success, 1);
+    handle.dns_resolver = Arc::new(source_routed_dns_resolver(
+        "192.0.2.0/24",
+        original_dst.ip().to_string().parse()?,
+        "203.0.113.20".parse()?,
+    )?);
+
+    let hello = crate::control::quic::test_utils::build_client_hello(Some("source.test"));
+    let packet = crate::control::quic::test_utils::protect_initial_packet(
+        b"dcid1234",
+        b"",
+        1,
+        0,
+        1,
+        &crate::control::quic::test_utils::wrap_crypto_frame(0, &hello),
+    );
+    serve_test_udp_to(&handle, client, original_dst, &packet).await?;
+
+    let tracked = handle
+        .connection_tracker
+        .snapshot()
+        .into_iter()
+        .next()
+        .expect("ready UDP endpoint must be tracked");
+    assert_eq!(tracked.domain.as_deref(), Some("source.test"));
+    handle.udp_pool.remove(client, original_dst);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_local_resolution_uses_client_source() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let original_dst = SocketAddr::new("127.0.0.1".parse()?, listener.local_addr()?.port());
+    let mut node = Node {
+        name: "local-resolve".into(),
+        protocol: honk_config::types::NodeProtocol::VMess,
+        address: "127.0.0.1".into(),
+        port: 9,
+        ..Default::default()
+    };
+    node.id = node.derive_id();
+    let mut config = udp_test_config("local-resolve", vec![node], vec![]);
+    config.ensure_builtin_nodes();
+    config.global.dial_mode = "domain+".into();
+    let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
+    let dial_target = Arc::new(std::sync::Mutex::new(None));
+    let handler = Arc::new(UdpTestHandler {
+        mode: UdpTestMode::TcpCaptureTarget(Arc::clone(&dial_target)),
+    });
+    let mut registry = ProxyRegistry::new();
+    registry.register(honk_outbound::proxy::ProtocolEntry::new(
+        honk_config::types::NodeProtocol::VMess,
+        handler,
+    ));
+    let dns_resolver =
+        source_routed_dns_resolver("127.0.0.42/32", "127.0.0.2".parse()?, "127.0.0.3".parse()?)?;
+    let dns_forwarder = dns_resolver.forwarder();
+    let plane = ControlPlane::new(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(registry),
+        dns_resolver,
+        dns_forwarder,
+    )?;
+    let handle = plane.spawn_handle();
+
+    let client_socket = tokio::net::TcpSocket::new_v4()?;
+    client_socket.bind("127.0.0.42:0".parse()?)?;
+    let mut client = client_socket.connect(original_dst).await?;
+    let (accepted, client_addr) = listener.accept().await?;
+    store_active_tcp_flow(&handle, original_dst, client_addr).await?;
+    let task_handle = handle.clone();
+    let task =
+        tokio::spawn(async move { task_handle.serve_connection(accepted, client_addr).await });
+    let hello = tls_client_hello("source.test");
+    client.write_all(&hello).await?;
+    let (mut upstream, _) =
+        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+    let (captured_target, captured_domain) = dial_target
+        .lock()
+        .expect("dial target")
+        .clone()
+        .expect("captured dial");
+    assert_eq!(captured_domain.as_deref(), Some("source.test"));
+    assert_eq!(
+        captured_target,
+        SocketAddr::new("127.0.0.2".parse()?, original_dst.port())
+    );
+
+    let mut received = vec![0; hello.len()];
+    upstream.read_exact(&mut received).await?;
+    assert_eq!(received, hello);
+    client.shutdown().await?;
+    upstream.shutdown().await?;
+    drop(client);
+    drop(upstream);
+    tokio::time::timeout(Duration::from_secs(5), task).await???;
+    Ok(())
+}
+
+type CapturedTcpTarget = Arc<std::sync::Mutex<Option<(SocketAddr, Option<String>)>>>;
+
 #[derive(Debug, Clone)]
 enum UdpTestMode {
     DialError,
@@ -1445,12 +1837,16 @@ enum UdpTestMode {
         sends: Arc<std::sync::atomic::AtomicUsize>,
     },
     Success,
+    DnsResponse {
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    },
     #[cfg(feature = "ebpf")]
     KernelSocket(Arc<UdpSocket>),
     TcpHold {
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
     },
+    TcpCaptureTarget(CapturedTcpTarget),
     Hold {
         entered: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
@@ -1472,6 +1868,7 @@ enum UdpTestMode {
 struct UdpTestTransport {
     mode: UdpTestMode,
     relay: SocketAddr,
+    replied: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -1506,11 +1903,23 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
         }
     }
 
-    async fn recv_packet(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         #[cfg(feature = "ebpf")]
         if let UdpTestMode::KernelSocket(socket) = &self.mode {
-            let (size, _) = socket.recv_from(_buf).await?;
+            let (size, _) = socket.recv_from(buf).await?;
             return Ok((size, self.relay));
+        }
+        if matches!(self.mode, UdpTestMode::DnsResponse { .. })
+            && !self
+                .replied
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let response = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            buf[..response.len()].copy_from_slice(&response);
+            return Ok((response.len(), self.relay));
+        }
+        if matches!(self.mode, UdpTestMode::DnsResponse { .. }) {
+            return std::future::pending().await;
         }
         Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
     }
@@ -1576,13 +1985,17 @@ impl honk_outbound::proxy::TcpOutbound for UdpTestHandler {
         target_domain: Option<&str>,
         _connect_timeout: Duration,
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
-        let UdpTestMode::TcpHold { entered, release } = &self.mode else {
-            return Err(anyhow::anyhow!(
-                "TCP dial is not used by the UDP lifecycle tests"
-            ));
-        };
-        entered.notify_one();
-        release.notified().await;
+        match &self.mode {
+            UdpTestMode::TcpHold { entered, release } => {
+                entered.notify_one();
+                release.notified().await;
+            }
+            UdpTestMode::TcpCaptureTarget(captured) => {
+                *captured.lock().expect("dial target") =
+                    Some((target, target_domain.map(str::to_owned)));
+            }
+            _ => anyhow::bail!("TCP dial is not used by the UDP lifecycle tests"),
+        }
         let stream = TcpStream::connect(target).await?;
         Ok(honk_outbound::proxy::ProxyStream {
             stream: Box::new(stream),
@@ -1631,6 +2044,9 @@ impl honk_outbound::proxy::PacketOutbound for UdpTestHandler {
                 entered.notify_one();
                 release.notified().await;
             }
+            UdpTestMode::DnsResponse { dials } => {
+                dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             _ => {}
         }
         match &self.mode {
@@ -1640,6 +2056,7 @@ impl honk_outbound::proxy::PacketOutbound for UdpTestHandler {
             _ => Ok(Arc::new(UdpTestTransport {
                 mode: self.mode.clone(),
                 relay: target,
+                replied: std::sync::atomic::AtomicBool::new(false),
             })),
         }
     }
@@ -3036,8 +3453,26 @@ async fn udp_initializing_follower_requires_slow_permit_via_shared_helper() {
     drop(lease);
 }
 
+fn resolve_udp_score_plan(
+    config: &Config,
+    manager: &GroupManager,
+    outbound: &str,
+    ipver: IpVersion,
+) -> ResolvedUdpPlan {
+    resolve_udp_outbound_plan_for_target(
+        config,
+        manager,
+        outbound,
+        &crate::group::ScoreSelectionContext::aggregate(
+            crate::group::SelectionNetwork::Udp,
+            ProbeDomain::DataUdp,
+            ipver,
+        ),
+    )
+}
+
 #[test]
-fn resolve_udp_outbound_plan_preserves_terminal_provenance() {
+fn resolve_udp_score_plan_preserves_terminal_provenance() {
     let first = Node {
         id: uuid::Uuid::new_v4(),
         name: "first".into(),
@@ -3073,7 +3508,7 @@ fn resolve_udp_outbound_plan_preserves_terminal_provenance() {
     );
     let manager = GroupManager::new(&config.groups, &config.nodes);
 
-    let direct = resolve_udp_outbound_plan(&config, &manager, "direct", IpVersion::V4);
+    let direct = resolve_udp_score_plan(&config, &manager, "direct", IpVersion::V4);
     assert_eq!(direct.mode, crate::group::SelectionPlanMode::Authoritative);
     assert_eq!(
         direct
@@ -3084,7 +3519,7 @@ fn resolve_udp_outbound_plan_preserves_terminal_provenance() {
         ["direct"]
     );
 
-    let node = resolve_udp_outbound_plan(&config, &manager, "first", IpVersion::V4);
+    let node = resolve_udp_score_plan(&config, &manager, "first", IpVersion::V4);
     assert_eq!(node.mode, crate::group::SelectionPlanMode::Authoritative);
     assert_eq!(
         node.nodes
@@ -3094,7 +3529,7 @@ fn resolve_udp_outbound_plan_preserves_terminal_provenance() {
         ["first"]
     );
 
-    let nested = resolve_udp_outbound_plan(&config, &manager, "nested-parent", IpVersion::V4);
+    let nested = resolve_udp_score_plan(&config, &manager, "nested-parent", IpVersion::V4);
     assert_eq!(nested.mode, crate::group::SelectionPlanMode::Authoritative);
     assert_eq!(
         nested
@@ -3105,7 +3540,7 @@ fn resolve_udp_outbound_plan_preserves_terminal_provenance() {
         ["first"]
     );
 
-    let final_plan = resolve_udp_outbound_plan(&config, &manager, "empty-final", IpVersion::V4);
+    let final_plan = resolve_udp_score_plan(&config, &manager, "empty-final", IpVersion::V4);
     assert_eq!(
         final_plan.mode,
         crate::group::SelectionPlanMode::ColdUrlTest
@@ -3121,7 +3556,7 @@ fn resolve_udp_outbound_plan_preserves_terminal_provenance() {
 }
 
 #[test]
-fn resolve_udp_outbound_plan_tracks_v4_fallback_and_final_resolution_guards() {
+fn resolve_udp_score_plan_tracks_v4_fallback_and_final_resolution_guards() {
     let v4_only = Node {
         id: uuid::Uuid::new_v4(),
         name: "v4-only".into(),
@@ -3165,7 +3600,7 @@ fn resolve_udp_outbound_plan_tracks_v4_fallback_and_final_resolution_guards() {
     alive.report_unavailable_forced(v4_only_id, ProbeDomain::DnsUdp, IpVersion::V6);
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
 
-    let v4_fallback = resolve_udp_outbound_plan(&config, &manager, "v4-group", IpVersion::V6);
+    let v4_fallback = resolve_udp_score_plan(&config, &manager, "v4-group", IpVersion::V6);
     assert_eq!(
         v4_fallback.mode,
         crate::group::SelectionPlanMode::ColdUrlTest
@@ -3180,11 +3615,11 @@ fn resolve_udp_outbound_plan_tracks_v4_fallback_and_final_resolution_guards() {
         ["v4-only"]
     );
 
-    let empty = resolve_udp_outbound_plan(&config, &manager, "empty", IpVersion::V4);
+    let empty = resolve_udp_score_plan(&config, &manager, "empty", IpVersion::V4);
     assert!(empty.nodes.is_empty());
     assert_eq!(empty.mode, crate::group::SelectionPlanMode::Authoritative);
 
-    let missing = resolve_udp_outbound_plan(&config, &manager, "missing-final", IpVersion::V4);
+    let missing = resolve_udp_score_plan(&config, &manager, "missing-final", IpVersion::V4);
     assert_eq!(
         missing
             .nodes
@@ -3194,7 +3629,7 @@ fn resolve_udp_outbound_plan_tracks_v4_fallback_and_final_resolution_guards() {
         ["direct"]
     );
 
-    let cycle = resolve_udp_outbound_plan(&config, &manager, "cycle-a", IpVersion::V4);
+    let cycle = resolve_udp_score_plan(&config, &manager, "cycle-a", IpVersion::V4);
     assert!(
         cycle.nodes.is_empty(),
         "final cycles fail closed instead of bypassing policy"
@@ -3202,7 +3637,7 @@ fn resolve_udp_outbound_plan_tracks_v4_fallback_and_final_resolution_guards() {
 }
 
 #[test]
-fn resolve_udp_outbound_plan_explicit_node_falls_back_to_v4_through_final() {
+fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
     let node = Node {
         id: uuid::Uuid::new_v4(),
         name: "v4-explicit".into(),
@@ -3223,7 +3658,7 @@ fn resolve_udp_outbound_plan_explicit_node_falls_back_to_v4_through_final() {
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive.clone()));
 
     for outbound in ["v4-explicit", "final-to-explicit"] {
-        let plan = resolve_udp_outbound_plan(&config, &manager, outbound, IpVersion::V6);
+        let plan = resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6);
         assert_eq!(plan.mode, crate::group::SelectionPlanMode::Authoritative);
         assert_eq!(plan.ipver, IpVersion::V4, "{outbound}");
         assert_eq!(
@@ -3237,7 +3672,7 @@ fn resolve_udp_outbound_plan_explicit_node_falls_back_to_v4_through_final() {
     }
 
     for outbound in ["direct", "block"] {
-        let plan = resolve_udp_outbound_plan(&config, &manager, outbound, IpVersion::V6);
+        let plan = resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6);
         assert_eq!(plan.ipver, IpVersion::V6, "{outbound}");
         assert_eq!(
             plan.nodes
@@ -3253,7 +3688,7 @@ fn resolve_udp_outbound_plan_explicit_node_falls_back_to_v4_through_final() {
     }
     for outbound in ["v4-explicit", "final-to-explicit"] {
         assert!(
-            resolve_udp_outbound_plan(&config, &manager, outbound, IpVersion::V6)
+            resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6)
                 .nodes
                 .is_empty(),
             "{outbound} must stay empty when neither family is selectable"
@@ -3262,7 +3697,7 @@ fn resolve_udp_outbound_plan_explicit_node_falls_back_to_v4_through_final() {
 }
 
 #[test]
-fn resolve_udp_outbound_plan_excludes_unselectable_explicit_node() {
+fn resolve_udp_score_plan_excludes_unselectable_explicit_node() {
     let node = udp_test_node();
     let config = udp_test_config("udp-test", vec![node], vec![]);
     let alive = Arc::new(AliveDialerSet::new());
@@ -3271,7 +3706,7 @@ fn resolve_udp_outbound_plan_excludes_unselectable_explicit_node() {
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
 
-    let plan = resolve_udp_outbound_plan(&config, &manager, "udp-test", IpVersion::V4);
+    let plan = resolve_udp_score_plan(&config, &manager, "udp-test", IpVersion::V4);
 
     assert!(plan.nodes.is_empty());
 }
@@ -3292,7 +3727,7 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
         let active = active.clone();
         let max_active = max_active.clone();
         let release_first = release_first.clone();
-        Arc::new(move |node: Node| {
+        Arc::new(move |_: usize, node: Node| {
             let starts = starts.clone();
             let active = active.clone();
             let max_active = max_active.clone();
@@ -3427,7 +3862,7 @@ async fn udp_stagger_drain_reports_completed_error_without_cancelling_ready_lose
     let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare: UdpPrepare<String> = {
         let release = release.clone();
-        Arc::new(move |node: Node| {
+        Arc::new(move |_: usize, node: Node| {
             let release = release.clone();
             Box::pin(async move {
                 release.notified().await;
@@ -3499,7 +3934,8 @@ async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay(
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String> = Arc::new(|node: Node| Box::pin(async move { Ok(node.name) }));
+    let prepare: UdpPrepare<String> =
+        Arc::new(|_: usize, node: Node| Box::pin(async move { Ok(node.name) }));
     let callbacks = UdpStaggerCallbacks {
         is_eligible: Arc::new(|_| true),
         on_dial_error: Arc::new(|_| panic!("authoritative success must not report an error")),
@@ -3552,7 +3988,7 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
     let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare: UdpPrepare<()> =
-        Arc::new(|_: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
+        Arc::new(|_: usize, _: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
     let callbacks = UdpStaggerCallbacks {
         is_eligible: Arc::new(|_| true),
         on_dial_error: {
@@ -3608,7 +4044,7 @@ async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare: UdpPrepare<()> =
-        Arc::new(|_: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
+        Arc::new(|_: usize, _: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
     let callbacks = UdpStaggerCallbacks {
         is_eligible: Arc::new(|_| true),
         on_dial_error: {
@@ -3659,7 +4095,7 @@ async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() 
     let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare: UdpPrepare<String> = {
         let became_ineligible = became_ineligible.clone();
-        Arc::new(move |node: Node| {
+        Arc::new(move |_: usize, node: Node| {
             let became_ineligible = became_ineligible.clone();
             Box::pin(async move {
                 if node.name == "became-ineligible" {
@@ -4397,6 +4833,35 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                 let direct_stats = control.stats.udp_snapshot().nfqueue;
                 anyhow::ensure!(direct_stats.direct_accepted == 1);
                 anyhow::ensure!(direct_stats.proxy_copied == 0);
+                let tc_status = std::process::Command::new("tc")
+                    .args([
+                        "filter",
+                        "add",
+                        "dev",
+                        "honk-wan0",
+                        "egress",
+                        "pref",
+                        "1",
+                        "matchall",
+                        "action",
+                        "drop",
+                    ])
+                    .status()?;
+                anyhow::ensure!(tc_status.success(), "failed to install classic TC sentinel");
+                client.send_to(b"later-hook", direct_dst).await?;
+                anyhow::ensure!(
+                    tokio::time::timeout(
+                        Duration::from_millis(25),
+                        server_direct.recv_from(&mut buffer),
+                    )
+                    .await
+                    .is_err(),
+                    "honk terminated the TC chain before a later classifier"
+                );
+                let tc_status = std::process::Command::new("tc")
+                    .args(["filter", "del", "dev", "honk-wan0", "egress", "pref", "1"])
+                    .status()?;
+                anyhow::ensure!(tc_status.success(), "failed to remove classic TC sentinel");
 
                 let proxy_dst = SocketAddr::from(([198, 51, 100, 2], 41002));
                 let proxy_payload = b"\x80proxy-first";

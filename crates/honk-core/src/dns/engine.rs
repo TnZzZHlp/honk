@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -9,7 +9,7 @@ use super::planner::{
     ResponseTraversal, UpstreamTag,
 };
 use super::policy::PolicyId;
-use super::query::{IngressProfile, QueryContext, QueryError};
+use super::query::{DnsRequestMeta, IngressProfile, QueryContext, QueryError};
 use super::response::{ResponseError, ResponseTemplate};
 use super::routing::DnsRouter;
 
@@ -70,6 +70,7 @@ pub(crate) struct AnalyzedResponse {
     pub wire: Vec<u8>,
     pub class: ResponseClass,
     pub answer_ips: Vec<IpAddr>,
+    pub strict_reusable: bool,
 }
 
 pub(crate) enum ResponseDirective {
@@ -84,6 +85,7 @@ pub(crate) enum ResponseDirective {
     Requery {
         upstream: UpstreamTag,
         traversal: ResponseTraversal,
+        strict_reusable: bool,
     },
 }
 
@@ -107,11 +109,11 @@ impl DnsEngine {
     pub(crate) fn prepare(
         &self,
         raw_query: &[u8],
-        original_dst: Option<SocketAddr>,
+        metadata: DnsRequestMeta,
         ingress: IngressProfile,
     ) -> Result<PreparedQuery, EngineError> {
         let parsed = Self::parse_query(raw_query, ingress)?;
-        self.prepare_parsed(parsed, original_dst, false)
+        self.prepare_parsed(parsed, metadata, false)
     }
 
     pub(crate) fn parse_query(
@@ -139,7 +141,7 @@ impl DnsEngine {
     pub(crate) fn prepare_parsed(
         &self,
         parsed: ParsedQuery,
-        original_dst: Option<SocketAddr>,
+        metadata: DnsRequestMeta,
         compatibility: bool,
     ) -> Result<PreparedQuery, EngineError> {
         let ParsedQuery {
@@ -150,7 +152,7 @@ impl DnsEngine {
         let context = RequestContext {
             domain: &domain,
             qtype,
-            original_dst,
+            metadata,
         };
         let plan = match self.planner.plan_request(context) {
             Err(PlanError::MissingOriginalDestination) if compatibility => {
@@ -174,9 +176,13 @@ impl DnsEngine {
         wire: Vec<u8>,
         strict: bool,
     ) -> Result<ResponseDirective, EngineError> {
-        if strict {
+        let truncated = super::response::is_truncated(&wire);
+        let strict_reusable = if strict {
             ResponseTemplate::check(&prepared.query, &wire)?;
-        }
+            !truncated
+        } else {
+            ResponseTemplate::check(&prepared.query, &wire).is_ok() && !truncated
+        };
         let class = classify_response(&wire);
         if matches!(class, ResponseClass::Nxdomain | ResponseClass::Servfail) {
             return Ok(ResponseDirective::Accept {
@@ -184,11 +190,16 @@ impl DnsEngine {
                     wire,
                     class,
                     answer_ips: Vec::new(),
+                    strict_reusable,
                 },
                 traversal,
             });
         }
-        let answer_ips = super::forwarder::extract_answer_ips(&wire);
+        let answer_ips = if truncated {
+            Vec::new()
+        } else {
+            super::forwarder::extract_answer_ips(&wire)
+        };
         let current_traversal = traversal.clone();
         let planned = self.planner.plan_response(
             ResponseContext {
@@ -198,13 +209,15 @@ impl DnsEngine {
             },
             traversal,
         );
-        let response = AnalyzedResponse {
+        let mut response = AnalyzedResponse {
             wire,
             class,
             answer_ips,
+            strict_reusable,
         };
         let plan = match planned {
             Err(PlanError::UpstreamCycle { .. } | PlanError::DepthExceeded { .. }) if !strict => {
+                response.strict_reusable = false;
                 return Ok(ResponseDirective::Accept {
                     response,
                     traversal: current_traversal,
@@ -227,6 +240,7 @@ impl DnsEngine {
             } => ResponseDirective::Requery {
                 upstream,
                 traversal,
+                strict_reusable: response.strict_reusable,
             },
         })
     }

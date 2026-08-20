@@ -6,7 +6,6 @@
 //! and returns the result.  It also supports background prefetch to
 //! warm the cache for frequently-accessed domains.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +19,7 @@ use super::engine::{DnsEngine, EngineError};
 use super::policy::PolicyId;
 use super::response::ResponseError;
 use super::routing::DnsRouter;
-use honk_config::dns::{DnsConfig, DnsStrategy};
+use honk_config::dns::{DnsConfig, DnsStrategy, SYSTEM_HOSTS_PATH};
 
 /// Abstraction over a pool of DNS upstream servers.
 ///
@@ -77,7 +76,7 @@ enum AsIsExchangeError {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ResolveMode {
     Strict,
     Compatibility,
@@ -177,24 +176,24 @@ impl DnsForwarder {
         Ok(self.with_policy_id(policy_id))
     }
 
-    pub(crate) fn with_hosts_from_config(self, config: &DnsConfig) -> anyhow::Result<Self> {
-        self.with_hosts_file(config.use_host, hosts::SYSTEM_HOSTS_PATH)
-    }
-
-    fn with_hosts_file(mut self, enabled: bool, path: impl AsRef<Path>) -> anyhow::Result<Self> {
-        if !enabled {
+    pub(crate) fn with_hosts_from_config(mut self, config: &DnsConfig) -> anyhow::Result<Self> {
+        if config.hosts.is_empty() {
             self.hosts = None;
             return Ok(self);
         }
-        let path = path.as_ref();
-        let hosts = hosts::HostsFile::load(path)
+
+        let mut hosts = hosts::HostsFile::default();
+        for source in &config.hosts {
+            let path = honk_config::paths::resolve_dependency_path(source);
+            let loaded = if source == SYSTEM_HOSTS_PATH {
+                hosts::HostsFile::load(&path)
+            } else {
+                hosts::HostsFile::load_rules(&path)
+            }
             .with_context(|| format!("failed to load DNS hosts file {}", path.display()))?;
-        tracing::info!(
-            path = %path.display(),
-            hostnames = hosts.len(),
-            addresses = hosts.address_count(),
-            "Loaded DNS hosts snapshot"
-        );
+            hosts.merge(loaded);
+        }
+        tracing::info!(sources = config.hosts.len(), "Loaded DNS hosts snapshot");
         self.hosts = Some(Arc::new(hosts));
         Ok(self)
     }
@@ -464,15 +463,14 @@ mod response {
 mod strategy {
     use anyhow::Context;
     use bytes::Bytes;
-    use std::net::SocketAddr;
 
     use tracing::debug;
 
-    use crate::dns::query::QueryContext;
+    use crate::dns::query::{DnsRequestMeta, QueryContext};
     use honk_config::dns::DnsStrategy;
 
-    use super::DnsForwarder;
     use super::response::{make_empty_response, qtype_name, response_has_family_ips};
+    use super::{DnsForwarder, ResolveMode};
 
     impl DnsForwarder {
         /// Prefer-mode strategy (sing-box / dae `ipversion_prefer` semantics):
@@ -485,7 +483,8 @@ mod strategy {
             query: &QueryContext,
             qtype: u16,
             response: Bytes,
-            original_dst: Option<SocketAddr>,
+            metadata: DnsRequestMeta,
+            mode: ResolveMode,
         ) -> anyhow::Result<Bytes> {
             let preferred = match (&self.strategy, qtype) {
                 (DnsStrategy::PreferIpv4, 28) => 1u16,
@@ -493,7 +492,7 @@ mod strategy {
                 _ => return Ok(response),
             };
             if self
-                .preferred_family_has_answers(raw_query, query, preferred, original_dst)
+                .preferred_family_has_answers(raw_query, query, preferred, metadata, mode)
                 .await?
             {
                 debug!(
@@ -514,7 +513,8 @@ mod strategy {
             raw_query: &[u8],
             query: &QueryContext,
             preferred_qtype: u16,
-            original_dst: Option<SocketAddr>,
+            metadata: DnsRequestMeta,
+            mode: ResolveMode,
         ) -> anyhow::Result<bool> {
             let offsets = query
                 .question_offsets()
@@ -532,14 +532,16 @@ mod strategy {
 
             // Boxed: breaks the async recursion cycle through resolve_with_context
             // (the sibling uses the preferred qtype, so it never re-enters here).
-            let sibling = Box::pin(self.resolve_with_context_and_profile(
+            let sibling = Box::pin(self.resolve_inner(
                 &sibling_query,
-                original_dst,
+                metadata,
                 query.ingress(),
+                false,
+                mode,
             ))
             .await;
             Ok(match sibling {
-                Ok(resp) => response_has_family_ips(&resp, preferred_qtype),
+                Ok(outcome) => response_has_family_ips(outcome.rendered(), preferred_qtype),
                 Err(_) => {
                     debug!(
                         error_kind = "preferred_family_probe_failed",
@@ -569,7 +571,7 @@ mod tests {
     use std::net::{IpAddr, SocketAddr};
     use std::time::Duration;
 
-    use crate::dns::query::IngressProfile;
+    use crate::dns::query::{DnsRequestMeta, IngressProfile};
 
     include!("forwarder/tests/fixtures.rs");
     include!("forwarder/tests/service_flush.rs");

@@ -10,6 +10,7 @@ use crate::dns::forwarder::DnsForwarder;
 use crate::ebpf::EbpfBackend;
 #[cfg(test)]
 use crate::routing::Router;
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ mod transport;
 #[cfg(test)]
 mod tests;
 
+use crate::dns::query::{DnsRequestMeta, IngressProfile};
 use crate::dns::response::{build_dns_refused, build_dns_servfail};
 
 #[cfg(test)]
@@ -180,12 +182,12 @@ impl DnsController {
     pub(crate) async fn answer_query(
         &self,
         data: &[u8],
-        original_dst: Option<SocketAddr>,
-        ingress: crate::dns::query::IngressProfile,
+        metadata: DnsRequestMeta,
+        ingress: IngressProfile,
     ) -> Vec<u8> {
         match self
             .dns_service
-            .resolve_outcome_with_runtime(data, original_dst, ingress)
+            .resolve_outcome_with_runtime(data, metadata, ingress)
             .await
         {
             Ok((outcome, runtime)) => {
@@ -221,22 +223,27 @@ impl DnsController {
         use crate::dns::projection::{ProjectionFreshness, ProjectionObservation};
 
         let domain = outcome.domain();
-        let observation = match (outcome.status(), outcome.response_class()) {
-            (OutcomeStatus::Accepted, ResponseClass::Positive) => ProjectionObservation::Positive {
-                domain,
-                ips: outcome.answer_ips(),
-                advertised_ttl: outcome.expiry().ttl(),
-                freshness: if outcome.provenance() == Provenance::Stale {
-                    ProjectionFreshness::Stale
-                } else {
-                    ProjectionFreshness::Fresh
-                },
-            },
-            (OutcomeStatus::Accepted, ResponseClass::Nodata | ResponseClass::Nxdomain) => {
-                ProjectionObservation::Clear { domain }
-            }
-            (OutcomeStatus::Accepted, ResponseClass::Servfail) | (OutcomeStatus::Rejected, _) => {
-                ProjectionObservation::Retain
+        let observation = if crate::dns::response::is_truncated(outcome.reusable()) {
+            ProjectionObservation::Retain
+        } else {
+            match (outcome.status(), outcome.response_class()) {
+                (OutcomeStatus::Accepted, ResponseClass::Positive) => {
+                    ProjectionObservation::Positive {
+                        domain,
+                        ips: outcome.answer_ips(),
+                        advertised_ttl: outcome.expiry().ttl(),
+                        freshness: if outcome.provenance() == Provenance::Stale {
+                            ProjectionFreshness::Stale
+                        } else {
+                            ProjectionFreshness::Fresh
+                        },
+                    }
+                }
+                (OutcomeStatus::Accepted, ResponseClass::Nodata | ResponseClass::Nxdomain) => {
+                    ProjectionObservation::Clear { domain }
+                }
+                (OutcomeStatus::Accepted, ResponseClass::Servfail)
+                | (OutcomeStatus::Rejected, _) => ProjectionObservation::Retain,
             }
         };
         self.routing_projection

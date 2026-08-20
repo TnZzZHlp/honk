@@ -8,6 +8,7 @@ mod probe;
 mod tests;
 
 use self::collection::{DialerCollection, SLOW_DIAL_STREAK_MAX, TrafficVerdict};
+use crate::group::{ScoreFeedback, ScoreSelectionContext};
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
@@ -17,6 +18,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+type ScoreFeedbackFactory =
+    Arc<dyn Fn(Uuid, ScoreSelectionContext) -> Option<ScoreFeedback> + Send + Sync>;
 
 /// Per-(node, check_url) probe state for URLTest groups with a custom
 /// `check_url` (sing-box urltest `url` option). Deliberately simpler than
@@ -110,12 +114,15 @@ pub enum HttpProbeResult {
 /// (global `tcp_check_url`, or a group's custom `check_url`); `addr` is a
 /// pre-resolved IP for that URL's host. Only [`HttpProbeResult::WarmSuccess`]
 /// is healthy and carries a ranking RTT.
+/// Implementations own timeout handling; callers do not wrap the future in a
+/// competing deadline.
 pub trait HttpProber: Send + Sync {
     fn probe_http(
         &self,
         node_name: &str,
         addr: SocketAddr,
         url: &str,
+        timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = HttpProbeResult> + Send + 'static>>;
 }
 
@@ -132,10 +139,13 @@ pub type HttpProberRef = Arc<dyn HttpProber>;
 /// This catches nodes whose TCP path works but whose UDP path is broken
 /// (e.g. an AnyTLS server without UoT support) — a plain TCP probe can
 /// never see that failure mode.
+/// Implementations own timeout handling; callers do not wrap the future in a
+/// competing deadline.
 pub trait UdpProber: Send + Sync {
     fn probe_udp(
         &self,
         node_name: &str,
+        timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<Duration, String>> + Send + 'static>>;
 }
 
@@ -333,6 +343,7 @@ pub struct AliveDialerSet {
     /// When set, each periodic probe cycle runs a DNS-over-UDP exchange
     /// through the node's UDP data path after the TCP probe.
     udp_prober: RwLock<Option<UdpProberRef>>,
+    score_feedback: RwLock<Option<ScoreFeedbackFactory>>,
     /// Timestamp when each node was first registered (for grace period).
     node_registered_at: RwLock<HashMap<Uuid, Instant>>,
     /// Per-node per-domain/IP-version probe history for API/UI.
@@ -403,6 +414,7 @@ impl AliveDialerSet {
             direct_check_addr: RwLock::new(DEFAULT_DIRECT_CHECK_ADDR.to_string()),
             check_url_ips: RwLock::new(Vec::new()),
             udp_prober: RwLock::new(None),
+            score_feedback: RwLock::new(None),
             node_registered_at: RwLock::new(HashMap::new()),
             probe_history: RwLock::new(HashMap::new()),
             outbound_resolver: RwLock::new(None),
@@ -475,6 +487,13 @@ impl AliveDialerSet {
     /// [`AliveDialerSet::probe_node_udp`] after each node's TCP probe.
     pub fn set_udp_probe(&self, prober: UdpProberRef) {
         *self.udp_prober.write() = Some(prober);
+    }
+
+    pub fn set_score_feedback_factory<F>(&self, factory: F)
+    where
+        F: Fn(Uuid, ScoreSelectionContext) -> Option<ScoreFeedback> + Send + Sync + 'static,
+    {
+        *self.score_feedback.write() = Some(Arc::new(factory));
     }
 
     /// Install the DNS resolver for health-check targets (see [`ResolveHook`]).
@@ -791,6 +810,11 @@ impl AliveDialerSet {
     /// the data-UDP health domain (Go: `ReportAvailableTraffic`).
     pub fn report_available_traffic(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
         let idx = alive_index(domain, ipver);
+        // A real dial success breaks the consecutive dial-failure streak —
+        // even when the state is clean and nothing else needs updating.
+        if let Some(arr) = self.collections.read().get(&node_id) {
+            arr[idx].reset_dial_fail_streak();
+        }
         if self
             .states
             .read()
@@ -996,15 +1020,17 @@ impl AliveDialerSet {
         coll.latencies.avg().or_else(|| coll.latencies.last())
     }
 
-    /// Dial-failure handling: append one synthetic timeout sample and one
-    /// failure strike. The node's real history and moving average are
-    /// retained so URLTest tolerance hysteresis keeps its baseline; the
+    /// Dial-failure handling: only DIAL_FAILURE_STRIKE_AT consecutive dial
+    /// failures append the synthetic timeout sample and one failure strike —
+    /// a lone transient failure (the retry race rescues that flow) leaves no
+    /// selection state at all. The node's real history and moving average
+    /// are retained so URLTest tolerance hysteresis keeps its baseline; the
     /// strike demotes the node in ranking until max(strikes, 2) consecutive
     /// real successes clear it, which is what stops a fast-but-flaky node
     /// from reclaiming the top rank with a single lucky probe.
     pub fn record_dial_failure(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
-        let coll = self.get_or_create_collection(node_id, alive_index(domain, ipver));
-        coll.mark_unavailable();
+        self.get_or_create_collection(node_id, alive_index(domain, ipver))
+            .record_dial_failure();
     }
 
     /// Feed one REAL proxied dial's wall-clock latency (network round trip

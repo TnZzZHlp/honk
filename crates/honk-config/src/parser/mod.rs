@@ -42,6 +42,7 @@ pub fn parse_dae_config_file(path: impl AsRef<Path>) -> Result<Config, crate::Co
 
     match parse_dae_config(&input) {
         Ok(config) => Ok(config),
+        Err(err @ crate::ConfigError::UnsupportedPolicy(_)) => Err(err),
         Err(err) if loader.saw_include => Err(crate::ConfigError::Include(format!(
             "failed to parse configuration after resolving includes: {err}"
         ))),
@@ -688,24 +689,20 @@ fn merge_top_level_sections(sections: Vec<Section>) -> Vec<Section> {
     merged
 }
 
+fn parse_kv_pair(line: &str) -> Option<(&str, &str)> {
+    let trimmed = strip_unquoted_comment(line.trim()).trim();
+    let (key, value) = trimmed.split_once(':')?;
+    Some((
+        key.trim(),
+        value.trim().trim_matches('\'').trim_matches('"'),
+    ))
+}
+
 fn parse_kv_pairs(body: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for line in body.lines() {
-        let trimmed = strip_unquoted_comment(line.trim()).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(pos) = trimmed.find(':') {
-            let key = trimmed[..pos].trim().to_string();
-            let val = trimmed[pos + 1..]
-                .trim()
-                .trim_matches('\'')
-                .trim_matches('"')
-                .to_string();
-            map.insert(key, val);
-        }
-    }
-    map
+    body.lines()
+        .filter_map(parse_kv_pair)
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
 }
 
 fn strip_unquoted_comment(line: &str) -> &str {
@@ -747,6 +744,9 @@ fn parse_global_section(section: &Section) -> Result<GlobalConfig, crate::Config
     }
     if let Some(v) = kv.get("log_level") {
         cfg.log_level = v.clone();
+    }
+    if let Some(v) = kv.get("log_file") {
+        cfg.log_file = v.clone();
     }
     if let Some(v) = kv.get("disable_waiting_network") {
         cfg.disable_waiting_network = parse_bool(v);
@@ -865,14 +865,27 @@ fn parse_dns_section(section: &Section) -> Result<DnsConfig, crate::ConfigError>
         split_nested_sections(&section.body, &["upstream", "routing", "fixed_domain_ttl"])?;
     let mut cfg = DnsConfig::default();
     let mut saw_upstream = false;
-    let kv = parse_kv_pairs(dns_subs.first().map(|s| s.body.as_str()).unwrap_or(""));
+    let dns_body = dns_subs.first().map(|s| s.body.as_str()).unwrap_or("");
+    let kv = parse_kv_pairs(dns_body);
     if let Some(bind) = kv.get("bind") {
         cfg.bind.clone_from(bind);
         cfg.bind_endpoint()
             .map_err(|error| crate::ConfigError::Parse(error.to_string()))?;
     }
-    if let Some(v) = kv.get("use_host") {
-        cfg.use_host = parse_bool(v);
+    if kv.contains_key("hosts_file") {
+        return Err(crate::ConfigError::Parse(
+            "dns.hosts_file was removed; use one or more use_host paths".into(),
+        ));
+    }
+    for (key, source) in dns_body.lines().filter_map(parse_kv_pair) {
+        if key == "use_host" {
+            crate::dns::push_host_source(&mut cfg.hosts, source);
+        }
+    }
+    if let Some(value) = kv.get("client_subnet") {
+        cfg.client_subnet.clone_from(value);
+        cfg.client_subnet_mode()
+            .map_err(|error| crate::ConfigError::Parse(error.to_string()))?;
     }
 
     if let Some(v) = kv.get("ipversion_prefer") {
@@ -1191,6 +1204,11 @@ fn parse_dns_conditions(expr: &str, is_response: bool) -> Vec<crate::dns::DnsCon
                 .filter_map(|a| crate::dns::parse_qtype_token(a))
                 .collect();
             conds.push(crate::dns::DnsCond::Qtype { not, types });
+            continue;
+        }
+
+        if let Some(cidrs) = extract_fn_args(inner, "sip") {
+            conds.push(crate::dns::DnsCond::Sip { not, cidrs });
             continue;
         }
 
@@ -1596,7 +1614,7 @@ fn parse_group_section(section: &Section) -> Result<Vec<Group>, crate::ConfigErr
         };
         let kv = parse_kv_pairs(&grp.body);
         if let Some(policy) = kv.get("policy") {
-            group.policy = parse_group_policy(policy);
+            group.policy = parse_group_policy(policy)?;
         }
         if let Some(final_outbound) = kv.get("final") {
             group.final_outbound = Some(final_outbound.to_string());
@@ -1644,10 +1662,7 @@ fn parse_group_section(section: &Section) -> Result<Vec<Group>, crate::ConfigErr
     Ok(groups)
 }
 
-fn parse_group_policy(policy: &str) -> crate::group::GroupPolicy {
-    // dae accepts parameterized policies like `fixed(0)` / `min_moving_avg`.
-    // Strip the optional `(...)` argument before matching the base name so
-    // `policy: fixed(0)` is recognized as Selector (not the default fallthrough).
+fn parse_group_policy(policy: &str) -> Result<crate::group::GroupPolicy, crate::ConfigError> {
     let base = policy
         .trim()
         .split_once('(')
@@ -1655,15 +1670,19 @@ fn parse_group_policy(policy: &str) -> crate::group::GroupPolicy {
         .unwrap_or_else(|| policy.trim())
         .to_ascii_lowercase();
     match base.as_str() {
-        "select" | "selector" | "fixed" => crate::group::GroupPolicy::Selector,
+        "select" | "selector" | "fixed" => Ok(crate::group::GroupPolicy::Selector),
         "urltest" | "min_moving_avg" | "min_avg10" | "min_last_delay" => {
-            crate::group::GroupPolicy::URLTest
+            Ok(crate::group::GroupPolicy::URLTest)
         }
         "roundrobin" | "round_robin" | "loadbalance" | "balance" => {
-            crate::group::GroupPolicy::LoadBalance
+            Ok(crate::group::GroupPolicy::LoadBalance)
         }
-        "fallback" => crate::group::GroupPolicy::Fallback,
-        _ => crate::group::GroupPolicy::Selector,
+        "fallback" => Ok(crate::group::GroupPolicy::Fallback),
+        "score" => Ok(crate::group::GroupPolicy::Score),
+        "honk" => Err(crate::ConfigError::UnsupportedPolicy(
+            "group policy 'honk' was renamed to 'score'".into(),
+        )),
+        _ => Ok(crate::group::GroupPolicy::Selector),
     }
 }
 

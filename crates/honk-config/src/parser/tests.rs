@@ -25,12 +25,14 @@ mod parser_tests {
 global {
     tproxy_port: 12345
     log_level: info
+    log_file: '/var/log/honk/honk.log'
     dial_mode: domain
 }
 "#;
         let config = parse_dae_config(input).unwrap();
         assert_eq!(config.global.tproxy_port, 12345);
         assert_eq!(config.global.log_level, "info");
+        assert_eq!(config.global.log_file, "/var/log/honk/honk.log");
         assert_eq!(config.global.dial_mode, "domain");
     }
 
@@ -73,6 +75,16 @@ global {
         let explicitly_empty = parse_dae_config("global {\n    lan_interface:\n}").unwrap();
         assert!(explicitly_empty.global.lan_interface.is_empty());
         assert_eq!(config.global.wan_interface, vec!["ens3"]);
+    }
+
+    #[test]
+    fn test_parse_dns_client_subnet() {
+        let config = parse_dae_config("dns {\n    client_subnet: auto(9.9.9.9)\n}").unwrap();
+        assert_eq!(config.dns.client_subnet, "auto(9.9.9.9)");
+        assert!(config.dns.client_subnet_mode().unwrap().unwrap().is_auto());
+
+        let error = parse_dae_config("dns {\n    client_subnet: auto(example.com)\n}").unwrap_err();
+        assert!(error.to_string().contains("dns.client_subnet"));
     }
 
     #[test]
@@ -332,6 +344,29 @@ group {
             .find(|g| g.name == "my_group")
             .expect("my_group");
         assert_eq!(my_group.policy, crate::group::GroupPolicy::URLTest);
+    }
+
+    #[test]
+    fn test_parse_unknown_group_policy_remains_selector() {
+        let config = parse_dae_config("group {\n proxy {\n policy: future_policy\n }\n}").unwrap();
+        assert_eq!(config.groups[0].policy, crate::group::GroupPolicy::Selector);
+    }
+
+    #[test]
+    fn test_parse_score_group_policy_case_insensitively() {
+        for policy in ["score", "ScOrE"] {
+            let config =
+                parse_dae_config(&format!("group {{\n proxy {{\n policy: {policy}\n }}\n}}"))
+                    .unwrap();
+            assert_eq!(config.groups[0].policy, crate::group::GroupPolicy::Score);
+        }
+    }
+
+    #[test]
+    fn test_parse_legacy_honk_group_policy_is_actionable() {
+        let error = parse_dae_config("group {\n proxy {\n policy: honk\n }\n}").unwrap_err();
+        assert!(matches!(error, crate::ConfigError::UnsupportedPolicy(_)));
+        assert!(error.to_string().contains("renamed to 'score'"));
     }
 
     #[test]
@@ -959,6 +994,22 @@ dns {
 }
 
 #[test]
+fn test_dae_dns_rules_are_not_silently_dropped_by_structured_writer() {
+    let config = parse_dae_config(
+        "dns {\n routing {\n  request {\n   qname(example.com) -> reject\n  }\n }\n}",
+    )
+    .unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "original").unwrap();
+
+    let error = config.to_file(file.path().to_str().unwrap()).unwrap_err();
+
+    assert!(matches!(error, crate::ConfigError::Serialization(_)));
+    assert!(error.to_string().contains("dns.routing.request"));
+    assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "original");
+}
+
+#[test]
 fn test_parse_dns_request_routing_qtype() {
     let input = r#"
 dns {
@@ -1012,6 +1063,51 @@ dns {
         config.dns.routing.request.rules[1].action,
         crate::dns::DnsRequestAction::Reject
     );
+}
+
+#[test]
+fn test_parse_dns_request_routing_sip() {
+    let input = r#"
+dns {
+    routing {
+        request {
+            sip(192.168.50.1, 100.64.0.0/10, 2001:db8::/32) -> lan_proxy
+            !sip(127.0.0.0/8, ::1/128) && qname(suffix: example-isp.cn) -> asis
+        }
+        response {
+            sip(192.168.50.0/24) -> reject
+            fallback: accept
+        }
+    }
+}
+"#;
+    let config = parse_dae_config(input).unwrap();
+    let rules = &config.dns.routing.request.rules;
+    assert_eq!(rules.len(), 2);
+    match &rules[0].conditions[0] {
+        crate::dns::DnsCond::Sip { not, cidrs } => {
+            assert!(!not);
+            assert_eq!(cidrs, &["192.168.50.1", "100.64.0.0/10", "2001:db8::/32"]);
+        }
+        _ => panic!("expected Sip"),
+    }
+    match &rules[1].conditions[0] {
+        crate::dns::DnsCond::Sip { not, cidrs } => {
+            assert!(*not);
+            assert_eq!(cidrs, &["127.0.0.0/8", "::1/128"]);
+        }
+        _ => panic!("expected Sip"),
+    }
+    assert_eq!(rules[1].conditions.len(), 2);
+    let response_rules = &config.dns.routing.response.rules;
+    assert_eq!(response_rules.len(), 1);
+    match &response_rules[0].conditions[0] {
+        crate::dns::DnsCond::Sip { not, cidrs } => {
+            assert!(!not);
+            assert_eq!(cidrs, &["192.168.50.0/24"]);
+        }
+        _ => panic!("expected response Sip to be rejected by the router"),
+    }
 }
 
 #[test]
@@ -1295,26 +1391,34 @@ fn test_parse_dns_zero_max_cache_size_is_preserved_for_runtime_clamp() {
 }
 
 #[test]
-fn use_host_defaults_off_and_parses_dae_boolean_forms() {
-    assert!(!parse_dae_config("dns {}").unwrap().dns.use_host);
-    assert!(
-        parse_dae_config("dns {\n    use_host: true\n}")
-            .unwrap()
-            .dns
-            .use_host
+fn hosts_sources_default_off_and_collect_repeated_values() {
+    assert!(parse_dae_config("dns {}").unwrap().dns.hosts.is_empty());
+
+    let custom = parse_dae_config(
+        "dns {\n    use_host: true\n    use_host: 'rules-one.txt'\n    use_host: false\n    use_host: \"rules-two.txt\"\n    use_host: 'rules-one.txt'\n}",
+    )
+    .unwrap()
+    .dns;
+    assert_eq!(
+        custom.hosts,
+        ["/etc/hosts", "rules-one.txt", "rules-two.txt"]
     );
-    assert!(
+
+    assert_eq!(
         parse_dae_config("dns {\n    use_host: on\n}")
             .unwrap()
             .dns
-            .use_host
+            .hosts,
+        ["/etc/hosts"]
     );
     assert!(
-        !parse_dae_config("dns {\n    use_host: false\n}")
+        parse_dae_config("dns {\n    use_host: false\n}")
             .unwrap()
             .dns
-            .use_host
+            .hosts
+            .is_empty()
     );
+    assert!(parse_dae_config("dns {\n    hosts_file: 'rules.txt'\n}").is_err());
 }
 
 #[test]
