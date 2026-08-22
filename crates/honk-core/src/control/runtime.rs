@@ -648,6 +648,8 @@ impl ControlPlane {
                                         Some(spawn_network_refresh_retry(self.command_sender()));
                                 }
                             }
+                            let generation = self.runtime_registry.read().clone();
+                            generation.release_cached_quic_clients().await;
                             self.alive_set.notify_network_change();
                         }
                         Some(ControlCommand::Shutdown) | None => break,

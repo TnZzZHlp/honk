@@ -914,6 +914,19 @@ impl OutboundRuntimeRegistry {
         self.nodes.values()
     }
 
+    /// Drop cached QUIC connections and endpoints after a network change.
+    /// Existing flows keep their connection clones; new work rebuilds clients
+    /// against the current route and source address.
+    pub async fn release_cached_quic_clients(&self) {
+        futures_util::future::join_all(self.nodes.values().filter_map(|node| {
+            let ProtocolRuntime::Quic(runtime) = &node.runtime else {
+                return None;
+            };
+            Some(runtime.release_warm())
+        }))
+        .await;
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -1097,6 +1110,28 @@ mod tests {
         async fn release_warm(&self) {
             self.warm_released.store(true, Ordering::Release);
         }
+    }
+
+    #[tokio::test]
+    async fn network_change_releases_cached_quic_client_without_closing_runtime() {
+        let node = node("tuic-network-change", NodeProtocol::Tuic);
+        let registry = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
+        let runtime = registry.get(&node.id).unwrap();
+        let client: Arc<FakeQuicClient> = runtime
+            .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
+            .await
+            .unwrap();
+
+        registry.release_cached_quic_clients().await;
+
+        assert!(client.warm_released.load(Ordering::Acquire));
+        assert!(!client.force_closed.load(Ordering::Acquire));
+        assert!(!registry.is_shutdown());
+        let replacement: Arc<FakeQuicClient> = runtime
+            .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&client, &replacement));
     }
 
     #[test]
