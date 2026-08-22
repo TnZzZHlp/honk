@@ -1,4 +1,39 @@
+use super::task_offsets::current_task_process_name_offsets;
 use super::*;
+use aya::{
+    programs::ProgramType,
+    sys::{BpfHelper, is_helper_supported},
+};
+
+fn process_name_offsets() -> (u8, u32, u32) {
+    let helper_supported = is_helper_supported(
+        ProgramType::CgroupSockAddr,
+        BpfHelper::BPF_FUNC_get_current_task,
+    )
+    .unwrap_or(false);
+    if !helper_supported {
+        warn!(
+            "bpf_get_current_task is unavailable; process-name matching uses bpf_get_current_comm"
+        );
+        return (0, 0, 0);
+    }
+
+    match current_task_process_name_offsets() {
+        Some((task_mm_offset, mm_arg_start_offset)) => {
+            debug!(
+                task_mm_offset,
+                mm_arg_start_offset, "using command-line process names for eBPF routing"
+            );
+            (1, task_mm_offset, mm_arg_start_offset)
+        }
+        None => {
+            warn!(
+                "kernel BTF lacks task_struct.mm/mm_struct.arg_start; process-name matching uses bpf_get_current_comm"
+            );
+            (0, 0, 0)
+        }
+    }
+}
 
 impl RealEbpfBackend {
     pub async fn load(
@@ -79,6 +114,8 @@ impl RealEbpfBackend {
             }
         };
 
+        let (has_bpf_get_current_task, task_mm_offset, mm_arg_start_offset) =
+            process_name_offsets();
         let dae_param = DaeParam {
             tproxy_port: tproxy_port.to_be() as u32,
             dae0_ifindex,
@@ -88,6 +125,9 @@ impl RealEbpfBackend {
             dae_socket_mark: DAE_BYPASS_MARK,
             control_plane_pid: std::process::id(),
             local_ip: Self::iface_ipv4(local_ifname).unwrap_or(0),
+            has_bpf_get_current_task,
+            task_mm_offset,
+            mm_arg_start_offset,
             ..Default::default()
         };
         debug!(

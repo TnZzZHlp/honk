@@ -122,6 +122,11 @@ pub struct DaeParam {
     pub padding2: u16,
     pub dae_socket_mark: u32,
     pub local_ip: u32,
+    /// Runtime BTF offsets for `task_struct.mm` and `mm_struct.arg_start`.
+    /// They let the eBPF side read the process command line without assuming
+    /// a kernel-specific `task_struct` layout.
+    pub task_mm_offset: u32,
+    pub mm_arg_start_offset: u32,
 }
 
 // Pod impls are only needed on the userspace side (honk-core).
@@ -145,6 +150,8 @@ static PARAM: DaeParam = DaeParam {
     padding2: 0,
     dae_socket_mark: 0,
     local_ip: 0,
+    task_mm_offset: 0,
+    mm_arg_start_offset: 0,
 };
 
 /// Outbound indices written into eBPF `match_set.outbound`.

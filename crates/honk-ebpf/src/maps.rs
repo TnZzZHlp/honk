@@ -51,6 +51,8 @@ pub static PARAM: Global<DaeParam> = Global::new(DaeParam {
     padding2: 0,
     dae_socket_mark: 0,
     local_ip: 0,
+    task_mm_offset: 0,
+    mm_arg_start_offset: 0,
 });
 
 /// WAN interface ifindex used by the egress program to identify locally-
