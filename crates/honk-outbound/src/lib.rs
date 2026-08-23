@@ -5,6 +5,8 @@
 //! - `alive` — Per-protocol-per-IP-version alive detection with exponential backoff
 //! - `group` — Node group manager with load balancing policies
 
+#![allow(clippy::double_must_use)]
+
 pub mod alive;
 pub mod bootstrap;
 pub mod descriptor;

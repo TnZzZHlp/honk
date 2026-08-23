@@ -7,6 +7,8 @@
 //! in dae netns"). Trait-based backends (real aya + mock) for testing
 //! without kernel eBPF support.
 
+#![allow(clippy::double_must_use)]
+
 pub mod cachedb;
 #[cfg(feature = "clash-api")]
 pub mod clash_api;
