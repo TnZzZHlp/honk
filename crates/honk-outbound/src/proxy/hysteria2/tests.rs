@@ -13,6 +13,7 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 const TEST_PASSWORD: &str = "hy2-test-password";
 
@@ -121,12 +122,36 @@ async fn start_server_with_response(
     response_delay: Duration,
     response_status: u8,
 ) -> SocketAddr {
+    start_server_inner(password, response_delay, response_status, None).await
+}
+
+async fn start_server_with_request_notification(
+    password: &'static str,
+    tcp_request_received: Arc<Notify>,
+) -> SocketAddr {
+    start_server_inner(password, Duration::ZERO, 0, Some(tcp_request_received)).await
+}
+
+async fn start_server_inner(
+    password: &'static str,
+    response_delay: Duration,
+    response_status: u8,
+    tcp_request_received: Option<Arc<Notify>>,
+) -> SocketAddr {
     let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
+            let tcp_request_received = tcp_request_received.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
-                handle_connection(conn, password, response_delay, response_status).await;
+                handle_connection(
+                    conn,
+                    password,
+                    response_delay,
+                    response_status,
+                    tcp_request_received,
+                )
+                .await;
             });
         }
     });
@@ -160,7 +185,7 @@ async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8])
         while let Some(incoming) = endpoint.accept().await {
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
-                handle_connection(conn, password, Duration::ZERO, 0).await;
+                handle_connection(conn, password, Duration::ZERO, 0, None).await;
             });
         }
     });
@@ -172,6 +197,7 @@ async fn handle_connection(
     password: &'static str,
     response_delay: Duration,
     response_status: u8,
+    tcp_request_received: Option<Arc<Notify>>,
 ) {
     let authenticated = Arc::new(AtomicBool::new(false));
     // Uni streams: the client preface (control + QPACK encoder/decoder).
@@ -197,9 +223,18 @@ async fn handle_connection(
                 break;
             };
             let auth = Arc::clone(&bi_auth);
+            let tcp_request_received = tcp_request_received.clone();
             tokio::spawn(async move {
-                handle_server_stream(send, recv, auth, password, response_delay, response_status)
-                    .await;
+                handle_server_stream(
+                    send,
+                    recv,
+                    auth,
+                    password,
+                    response_delay,
+                    response_status,
+                    tcp_request_received,
+                )
+                .await;
             });
         }
     });
@@ -219,6 +254,7 @@ async fn handle_server_stream(
     password: &str,
     response_delay: Duration,
     response_status: u8,
+    tcp_request_received: Option<Arc<Notify>>,
 ) {
     let Ok(frame_type) = read_varint_stream(&mut recv).await else {
         return;
@@ -228,6 +264,9 @@ async fn handle_server_stream(
             handle_auth_request(&mut send, &mut recv, authenticated, password).await
         }
         FRAME_TYPE_TCP_REQUEST if authenticated.load(Ordering::Relaxed) => {
+            if let Some(tcp_request_received) = tcp_request_received {
+                tcp_request_received.notify_one();
+            }
             handle_tcp_request(&mut send, &mut recv, response_delay, response_status).await
         }
         _ => {}
@@ -647,7 +686,26 @@ async fn test_dial_tcp_does_not_wait_for_response() {
 }
 
 #[tokio::test]
-async fn test_first_read_sends_tcp_request_and_reports_response_error() {
+async fn test_dial_sends_tcp_request_before_returning() {
+    let tcp_request_received = Arc::new(Notify::new());
+    let server_addr =
+        start_server_with_request_notification(TEST_PASSWORD, Arc::clone(&tcp_request_received))
+            .await;
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = Hysteria2Handler::new();
+    let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
+
+    let _stream = handler
+        .dial(&node, target, None, Duration::from_secs(5))
+        .await
+        .expect("dial should send the Hysteria2 TCP request");
+    tokio::time::timeout(Duration::from_secs(1), tcp_request_received.notified())
+        .await
+        .expect("dial returned before the Hysteria2 TCP request reached the server");
+}
+
+#[tokio::test]
+async fn test_first_read_reports_tcp_response_error() {
     let server_addr = start_server_with_response(TEST_PASSWORD, Duration::ZERO, 1).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);
     let handler = Hysteria2Handler::new();
@@ -658,7 +716,7 @@ async fn test_first_read_sends_tcp_request_and_reports_response_error() {
         .unwrap();
     let error = tokio::time::timeout(Duration::from_secs(1), stream.stream.read_u8())
         .await
-        .expect("first read did not send the Hysteria2 TCP request")
+        .expect("first read did not report the Hysteria2 TCP response")
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }

@@ -53,7 +53,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 
 Delay tests time the proxied HTTP `HEAD` exchange through receipt of response headers; HTTPS includes the target TLS handshake. Cold reusable transports—AnyTLS, VLESS H2MUX/Mux.Cool, Hysteria2, TUIC, and Juicity—first establish their session or QUIC client in a temporary runtime, then run one measured exchange through it. The temporary runtime closes afterward, so scanning a large group does not leave reusable state per tested node resident. This warm-up has its own timeout before the measured timeout; a cold request can therefore take up to twice the requested timeout.
 
-Hysteria2 additionally follows sing-box's lazy-handshake rule: timing starts after its outbound dial returns because the target request is coalesced with the first application write. TUIC and Juicity complete the target request header inside the now-warm dial. All three QUIC protocols therefore exclude cold QUIC connection/authentication setup, while preserving their wire-specific target-handshake boundary. Reported values can be lower than releases that included cold setup.
+Hysteria2 writes its target request before its outbound dial returns, so a stale shared QUIC connection fails through the dial retry path. It still defers target-response validation until the first read. TUIC and Juicity likewise complete their target request header inside the now-warm dial. All three QUIC protocols therefore exclude cold QUIC connection/authentication setup while preserving their wire-specific target-handshake boundary.
 
 Successful measurements update the node latency history. Failures return `503` for a single node, are omitted from the group result, and append a failure strike used by URLTest selection.
 

@@ -55,7 +55,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
-use bytes::Bytes;
 use honk_config::node::Node;
 use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -203,16 +202,14 @@ const MAX_TCP_RESPONSE_BUFFER: usize =
 #[derive(Debug)]
 struct Hy2TcpStream {
     inner: crate::quic::QuicBiStream,
-    request: Option<Bytes>,
     response: Vec<u8>,
     body_offset: Option<usize>,
 }
 
 impl Hy2TcpStream {
-    fn new(inner: crate::quic::QuicBiStream, addr: &str) -> Self {
+    fn new(inner: crate::quic::QuicBiStream) -> Self {
         Self {
             inner,
-            request: Some(encode_tcp_request(addr).into()),
             response: Vec::new(),
             body_offset: None,
         }
@@ -287,9 +284,6 @@ impl AsyncRead for Hy2TcpStream {
         if output.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if self.request.is_some() {
-            std::task::ready!(self.as_mut().poll_flush(cx))?;
-        }
         loop {
             if let Some(offset) = self.body_offset {
                 if offset < self.response.len() {
@@ -334,55 +328,14 @@ impl AsyncWrite for Hy2TcpStream {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if input.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        if let Some(request) = self.request.take() {
-            let request_len = request.len();
-            let mut chunks = [request, Bytes::copy_from_slice(input)];
-            match self.inner.poll_write_chunks(cx, &mut chunks) {
-                Poll::Pending => {
-                    self.request = Some(chunks[0].clone());
-                    Poll::Pending
-                }
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(written)) if written <= request_len => {
-                    if !chunks[0].is_empty() {
-                        self.request = Some(chunks[0].clone());
-                    }
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Ok(written)) => Poll::Ready(Ok(written - request_len)),
-            }
-        } else {
-            AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, input)
-        }
+        AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, input)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(request) = self.request.take() {
-            let mut chunks = [request];
-            match self.inner.poll_write_chunks(cx, &mut chunks) {
-                Poll::Pending => {
-                    self.request = Some(chunks[0].clone());
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(_)) if !chunks[0].is_empty() => {
-                    self.request = Some(chunks[0].clone());
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(_)) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            }
-        }
         AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        std::task::ready!(self.as_mut().poll_flush(cx))?;
         AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
     }
 }
@@ -630,6 +583,7 @@ impl Hysteria2Handler {
         if addr.len() as u64 > MAX_ADDRESS_LENGTH {
             anyhow::bail!("Hysteria2: target address too long");
         }
+        let request: Arc<[u8]> = encode_tcp_request(&addr).into();
         let stream = crate::quic::dial_quic_stream(
             &client.quic,
             |timeout| {
@@ -637,16 +591,26 @@ impl Hysteria2Handler {
                 async move { client.connection(timeout).await }
             },
             connect_timeout,
-            move |conn| async move {
-                conn.open_bi()
-                    .await
-                    .map_err(|error| anyhow!("Hysteria2: open stream: {error}"))
+            move |conn| {
+                let request = Arc::clone(&request);
+                async move {
+                    let (mut send, recv) = conn
+                        .open_bi()
+                        .await
+                        .map_err(|error| anyhow!("Hysteria2: open stream: {error}"))?;
+                    // Keep Fast Open's lazy response validation, but expose a stale
+                    // shared connection while the dial skeleton can still retry it.
+                    send.write_all(request.as_ref())
+                        .await
+                        .context("Hysteria2: send TCP request")?;
+                    Ok((send, recv))
+                }
             },
             |_| true,
             "Hysteria2",
         )
         .await?;
-        let stream = Hy2TcpStream::new(stream, &addr);
+        let stream = Hy2TcpStream::new(stream);
         Ok(ProxyStream {
             stream: Box::new(stream),
             target_addr: target,
