@@ -114,7 +114,6 @@ mod events;
 mod iface_watch;
 mod process_name;
 mod syscall;
-mod task_offsets;
 
 pub use events::*;
 pub use iface_watch::{AttachedInterface, AttachedMap, IfaceWatcher};
