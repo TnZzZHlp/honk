@@ -82,7 +82,9 @@ use std::time::Duration;
 #[cfg(feature = "ebpf")]
 use std::time::Instant;
 use tokio::io::Interest;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(test)]
+use tokio::net::TcpListener;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, trace, warn};
 
@@ -145,8 +147,6 @@ pub struct ControlPlane {
     /// shared with the alive set's outbound resolver; rebuilt on reload.
     outbound_id_map: Arc<parking_lot::RwLock<std::collections::HashMap<uuid::Uuid, u8>>>,
     resource_budget: ResourceBudget,
-    /// Active TCP flow admission. Each permit accounts for the accepted
-    /// client socket and one outbound socket in the descriptor budget.
     concurrency_limit: Arc<tokio::sync::Semaphore>,
     /// Cold non-DNS UDP initialization budget. Ready endpoints bypass it.
     udp_concurrency_limit: Arc<tokio::sync::Semaphore>,

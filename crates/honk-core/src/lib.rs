@@ -589,6 +589,15 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
     let resource_budget = control::ResourceBudget::for_nofile(effective_nofile);
+    let tcp_flow_max = resource_budget.active_tcp_flows.saturating_mul(2);
+    if tcp_flow_max < 256 {
+        warn!(
+            nofile = resource_budget.effective_nofile,
+            tcp_floor = resource_budget.active_tcp_flows,
+            tcp_max = tcp_flow_max,
+            "Low TCP flow admission ceiling; raise RLIMIT_NOFILE in the service limits to avoid gateway-wide backpressure"
+        );
+    }
 
     // Install the bootstrap resolver for proxy-server hostname lookups so
     // node dials never depend on the (potentially self-intercepted) regular
@@ -1145,18 +1154,26 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         .unwrap_or_else(|| "Rule".to_string());
     #[cfg(not(feature = "clash-api"))]
     let mode = "Rule".to_string();
-    let default_selection = {
+    let (default_selection, valid_global_selections) = {
         let config = control_plane.config_handle();
         let config = config.read().await;
-        config
+        let selections = config
             .groups
-            .first()
+            .iter()
             .map(|group| group.name.clone())
-            .unwrap_or_else(|| "Proxy".to_string())
+            .chain(config.nodes.iter().map(|node| node.name.clone()))
+            .collect::<Vec<_>>();
+        let default = selections.first().cloned().unwrap_or_default();
+        (default, selections)
     };
     let global_selection = cache_db
         .as_ref()
         .and_then(|db| db.load_selector_choice("GLOBAL"))
+        .filter(|selection| {
+            valid_global_selections
+                .iter()
+                .any(|valid| valid == selection)
+        })
         .unwrap_or(default_selection);
     let mode_state: mode::SharedModeState = std::sync::Arc::new(parking_lot::RwLock::new(
         mode::ModeState::new(&mode, global_selection),
