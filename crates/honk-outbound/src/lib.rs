@@ -6,6 +6,7 @@
 //! - `group` — Node group manager with load balancing policies
 
 #![allow(clippy::double_must_use)]
+mod address_race;
 
 pub mod alive;
 pub mod bootstrap;

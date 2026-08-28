@@ -324,11 +324,11 @@ async fn stalled_tls_session_dial_respects_its_own_deadline() {
     .await;
     server.abort();
 
-    // Then: the dial itself expires instead of relying on caller cancellation.
+    // Then: the handshake expires instead of relying on caller cancellation.
     let outcome = result.expect("the AnyTLS dial must enforce an internal deadline");
     let error = outcome.err().expect("the stalled TLS dial must fail");
     assert!(
-        error.to_string().contains("AnyTLS session dial timed out"),
+        error.to_string().contains("AnyTLS TLS handshake timed out"),
         "unexpected error: {error:#}"
     );
 }
@@ -2401,6 +2401,52 @@ async fn speculative_detached_winner_commits_into_captured_pool_once() {
     assert!(pool.has_usable_session());
     drop(transport);
     assert!(session.streams.lock().unwrap().is_empty());
+    pool.shutdown();
+}
+
+#[tokio::test]
+async fn speculative_commit_binds_initial_generation_admission() {
+    let node = Node {
+        id: uuid::Uuid::new_v4(),
+        name: "speculative-initial-admission".into(),
+        protocol: NodeProtocol::AnyTLS,
+        address: "127.0.0.1:443".into(),
+        anytls_min_idle_session: Some(0),
+        ..Default::default()
+    };
+    let generation = Arc::new(
+        crate::runtime::OutboundRuntimeRegistry::build_reusing(
+            std::slice::from_ref(&node),
+            1,
+            None,
+        )
+        .unwrap()
+        .0,
+    );
+    let runtime = generation.get(&node.id).unwrap();
+    let pool = runtime.anytls_pool().unwrap();
+    assert!(!pool.dial_scope_matches(&generation));
+    let (session, _server) = establish_test_session("speculative-initial-admission").await;
+    let prepared = generation
+        .scope_dials(AnyTlsHandler::dial_udp_transport_speculative_for_pool_with(
+            &node,
+            Arc::clone(&pool),
+            "8.8.8.8:53".parse().unwrap(),
+            None,
+            Some(runtime),
+            {
+                let session = Arc::clone(&session);
+                move || async move { Ok(session) }
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(!pool.dial_scope_matches(&generation));
+
+    let transport = prepared.commit().await.unwrap();
+
+    assert!(pool.dial_scope_matches(&generation));
+    drop(transport);
     pool.shutdown();
 }
 

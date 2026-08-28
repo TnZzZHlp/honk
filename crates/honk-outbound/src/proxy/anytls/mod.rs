@@ -1686,7 +1686,11 @@ async fn connect_transport(
         None => Arc::new(crate::tls::build_connector(node)?),
     };
     let server_name = node.sni.clone().unwrap_or_else(|| node.host().to_string());
-    let tls = connector.connect(&server_name, tcp).await?;
+    let tls = tokio::time::timeout(connect_timeout, connector.connect(&server_name, tcp))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("AnyTLS TLS handshake timed out after {connect_timeout:?}")
+        })??;
     debug!("AnyTLS: TLS handshake completed with {}", addr);
     let (read, write) = tokio::io::split(crate::tls::BatchRead::new(tls));
 
@@ -1816,6 +1820,7 @@ impl AnyTlsHandler {
         if !crate::descriptor::network_allows_udp(node) {
             anyhow::bail!("node '{}' does not allow UDP", node.name);
         }
+        let commit_dial_scope = crate::runtime::capture_dial_admission();
 
         let (session, permit, detached) = match pool.checkout_speculative().await? {
             SpeculativeCheckout::Shared { session, permit } => (session, permit, None),
@@ -1848,21 +1853,25 @@ impl AnyTlsHandler {
             let commit_node = node.clone();
             let commit_pool = Arc::clone(&pool);
             let commit_runtime = runtime.clone();
-            return Ok(PreparedUdpTransport::new(transport, move || async move {
-                reservation.commit()?;
-                if commit_runtime.is_some() {
-                    Self::ensure_janitor(&commit_node, &commit_pool, commit_runtime);
-                }
-                Ok(())
+            return Ok(PreparedUdpTransport::new(transport, move || {
+                commit_dial_scope.scope(async move {
+                    reservation.commit()?;
+                    if commit_runtime.is_some() {
+                        Self::ensure_janitor(&commit_node, &commit_pool, commit_runtime);
+                    }
+                    Ok(())
+                })
             }));
         }
 
         let commit_node = node.clone();
-        Ok(PreparedUdpTransport::new(transport, move || async move {
-            if runtime.is_some() {
-                Self::ensure_janitor(&commit_node, &pool, runtime);
-            }
-            Ok(())
+        Ok(PreparedUdpTransport::new(transport, move || {
+            commit_dial_scope.scope(async move {
+                if runtime.is_some() {
+                    Self::ensure_janitor(&commit_node, &pool, runtime);
+                }
+                Ok(())
+            })
         }))
     }
 

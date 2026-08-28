@@ -59,7 +59,7 @@ impl ControlPlane {
         new_config: Config,
         drain: &DrainTracker,
     ) -> bool {
-        let current_config = self.config.read().await.clone();
+        let current_config = self.config.read().await.as_ref().clone();
         let candidate_log_file =
             crate::resolved_log_file_path(&new_config, self.log_file_override.as_deref());
         let restart_required = restart_required_changes(
@@ -347,6 +347,7 @@ impl ControlPlane {
                 }
                 let old_registry =
                     std::mem::replace(&mut *runtime_guard, Arc::clone(&new_runtime_registry));
+                new_runtime_registry.activate_background_dial_admission();
                 // Commit point for runtime reuse: only now, with the successor
                 // published, does the old generation record the transfer and
                 // skip those runtimes at drain/shutdown.
@@ -362,7 +363,7 @@ impl ControlPlane {
                 }
                 publication.commit();
                 *router_guard = new_router;
-                *config_guard = new_config;
+                *config_guard = Arc::new(new_config);
                 *group_guard = Arc::clone(&new_group_manager);
                 *outbound_guard = new_outbound_id_map;
                 *plan_guard = Arc::clone(&new_plan);
